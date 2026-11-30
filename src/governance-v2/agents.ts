@@ -1322,15 +1322,6 @@ export function verifyFacts(
         ));
         continue;
       }
-      if (existing && mark < existing.markMillis! && source.reliability < existing.reliability) {
-        out.findings.push(unresolved(
-          `person_fact_evidence:${key}:${row.key}`,
-          row.key,
-          `新 ${pb.discipline} 成绩“${pb.mark}”优于现有“${existing.mark}”，但来源可靠度 ${source.reliability} 低于现有来源 ${existing.reliability}，暂不覆盖。`,
-          "insufficient_evidence",
-        ));
-        continue;
-      }
       if (shouldUpdatePB(mark, source.reliability, existing))
         chosen.set(key, {
           mark: pb.mark,

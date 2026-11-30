@@ -222,13 +222,12 @@ export function shouldUpdatePB(
   reliability: number,
   existing?: { markMillis: number | null; reliability: number },
 ) {
+  // 来源达到可信门槛后，同项目 PB 只比较成绩；旧来源评级更高不能阻挡更快成绩。
   return (
     incoming !== null &&
     reliability >= 3 &&
     (!existing ||
-      (existing.markMillis !== null &&
-        incoming < existing.markMillis &&
-        reliability >= existing.reliability))
+      (existing.markMillis !== null && incoming < existing.markMillis))
   );
 }
 

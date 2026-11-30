@@ -102,6 +102,55 @@ test("PB parser refuses uncertain text and source recency cannot worsen PB", () 
   );
   assert.equal(shouldUpdatePB(1690000, 1), false);
 });
+test("PB accepts a faster trusted source even below the old source rating", () => {
+  assert.equal(shouldUpdatePB(1690000, 3, { markMillis: 1700000, reliability: 5 }), true);
+  assert.equal(shouldUpdatePB(1690000, 3), true);
+  assert.equal(shouldUpdatePB(1700000, 5, { markMillis: 1700000, reliability: 3 }), false);
+  assert.equal(shouldUpdatePB(1690000, 2, { markMillis: 1700000, reliability: 5 }), false);
+  assert.equal(shouldUpdatePB(null, 5), false);
+  assert.equal(shouldUpdatePB(1690000, 5, { markMillis: null, reliability: 5 }), false);
+});
+
+test("person facts select the fastest trusted PB across sources without rating conflicts", () => {
+  const input = batchInputSchema.parse({
+    unitType: "heat", unitKey: "pb", sequence: 0, sourceId: "s", raceSlug: "race",
+    organizations: [],
+    rows: [{ key: "r", name: "選手", pbs: [
+      { discipline: "m10000", mark: "28:20.00", sourceId: "higher" },
+      { discipline: "m10000", mark: "28:10.00", sourceId: "trusted" },
+      { discipline: "m10000", mark: "28:15.00", sourceId: "higher" },
+    ] }],
+  });
+  const context: Context = { ...ctx,
+    sources: [{ id: "s", reliability: 4 }, { id: "higher", reliability: 4 }, { id: "trusted", reliability: 3 }],
+    pbs: [{ id: "old-pb", updatedAt: "2024-01-01T00:00:00Z", personId: "p", discipline: "m10000", mark: "28:30.00", markMillis: 1710000, reliability: 5 }],
+  };
+  const facts = verifyFacts("b", input, context, res);
+  assert.deepEqual(facts.findings, []);
+  assert.equal(facts.changes.length, 1);
+  assert.equal(facts.changes[0].operation.kind, "personal_best");
+  if (facts.changes[0].operation.kind !== "personal_best") assert.fail();
+  assert.equal(facts.changes[0].operation.mark, "28:10.00");
+  assert.equal(facts.changes[0].operation.sourceId, "trusted");
+  assert.equal(facts.metrics.llmCalls, 0);
+  for (const mark of ["28:30.00", "28:40.00"]) {
+    input.rows[0].pbs = [{ discipline: "m10000", mark, sourceId: "trusted" }];
+    const skipped = verifyFacts("b", input, context, res);
+    assert.equal(skipped.changes.length, 0);
+    assert.equal(skipped.findings.length, 0);
+  }
+  input.rows[0].pbs = [{ discipline: "m10000", mark: "28:10.00", sourceId: "trusted" }];
+  for (const old of [context.pbs, []]) {
+    const blocked = verifyFacts("b", input, { ...context, pbs: old,
+      sources: [{ id: "trusted", reliability: 2 }] }, res);
+    assert.equal(blocked.changes.length, 0);
+    assert.equal(blocked.findings[0]?.code, "insufficient_evidence");
+  }
+  const empty = verifyFacts("b", input, { ...context, pbs: [] }, res);
+  assert.equal(empty.changes.length, 1);
+  assert.equal(empty.findings.length, 0);
+});
+
 test("manifest rejects duplicate units and accepts the reopened qualifier", () => {
   const batch = batchInputSchema.parse({
     unitType: "leg",
