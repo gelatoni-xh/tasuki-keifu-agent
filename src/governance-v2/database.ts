@@ -295,7 +295,7 @@ export class GovernanceDB {
     );
     if (!r.rowCount) throw new Error("Only a failed task can be retried");
   }
-  async loadContext(task: Task, input: BatchInput): Promise<Context> {
+  async loadContext(task: Task, input: BatchInput, membershipOrganizations = false): Promise<Context> {
     const c = await this.readPool.connect();
     try {
       const race = (
@@ -415,7 +415,11 @@ export class GovernanceDB {
       const orgNames = input.organizations.map((o) => normalizeName(o.name));
       const orgRows = (
         await c.query(
-          `SELECT o.*, COALESCE((SELECT array_agg(n.value) FROM public."NameVariant" n WHERE n."organizationId"=o.id),'{}') AS aliases FROM public."Organization" o WHERE lower(regexp_replace(normalize(o."nameJa",NFKC),'[[:space:]・･]','','g'))=ANY($1::text[]) OR lower(regexp_replace(normalize(COALESCE(o."shortName",''),NFKC),'[[:space:]・･]','','g'))=ANY($1::text[]) OR LEFT(normalize(o."nameJa",NFKC),2)=ANY($3::text[]) OR o.slug=ANY($4::text[]) OR o.id=ANY($2::text[]) OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."organizationId"=o.id AND (lower(regexp_replace(normalize(n.value,NFKC),'[[:space:]・･]','','g'))=ANY($1::text[]) OR LEFT(normalize(n.value,NFKC),2)=ANY($3::text[])))`,
+          `SELECT o.*, COALESCE((SELECT array_agg(n.value) FROM public."NameVariant" n WHERE n."organizationId"=o.id),'{}') AS aliases FROM public."Organization" o WHERE lower(regexp_replace(normalize(o."nameJa",NFKC),'[[:space:]・･]','','g'))=ANY($1::text[]) OR lower(regexp_replace(normalize(COALESCE(o."shortName",''),NFKC),'[[:space:]・･]','','g'))=ANY($1::text[]) OR LEFT(normalize(o."nameJa",NFKC),2)=ANY($3::text[]) OR o.slug=ANY($4::text[]) OR o.id=ANY($2::text[]) OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."organizationId"=o.id AND (lower(regexp_replace(normalize(n.value,NFKC),'[[:space:]・･]','','g'))=ANY($1::text[]) OR LEFT(normalize(n.value,NFKC),2)=ANY($3::text[])))
+          OR ($5::boolean AND EXISTS(SELECT 1 FROM unnest($1::text[]) label
+            WHERE length(label)>=2 AND (strpos(lower(regexp_replace(normalize(o."nameJa",NFKC),'[[:space:]・･]','','g')),label)>0
+              OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."organizationId"=o.id
+                AND strpos(lower(regexp_replace(normalize(n.value,NFKC),'[[:space:]・･]','','g')),label)>0))))`,
           [
             orgNames,
             [
@@ -427,6 +431,7 @@ export class GovernanceDB {
               o.name.normalize("NFKC").slice(0, 2),
             ),
             input.organizations.map((o) => o.slug).filter(Boolean),
+            membershipOrganizations,
           ],
         )
       ).rows;

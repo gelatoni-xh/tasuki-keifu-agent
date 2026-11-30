@@ -169,7 +169,7 @@ export class EventRunner {
         },
       };
       const graph = task.inputManifest.agentMode === "membership_only"
-        ? buildMembershipGraph(graphDeps)
+        ? buildMembershipGraph({ ...graphDeps, resolveOrganizations: true })
         : task.inputManifest.agentMode === "person_facts_only"
           ? buildPersonFactsGraph({ ...graphDeps, checkpointer: this.saver })
           : buildBatchGraph(graphDeps);
@@ -191,12 +191,12 @@ export class EventRunner {
             : state.plan;
         }
         else if (task.inputManifest.agentMode === "membership_only") {
-          const context = await this.db.loadContext(task, input);
+          const context = await this.db.loadContext(task, input, true);
           const organizationMap = Object.fromEntries(input.organizations.map(o => {
             const sourceKey = o.sourceKey ?? `org:${normalizeName(o.name)}`;
-            const mapped = context.sourceMappings.find(m => m.entityType === "organization" && m.sourceKey === sourceKey)?.organizationId;
-            const fallback = context.organizations.filter(c => [c.nameJa, ...(c.aliases ?? [])].some(name =>
-              normalizeOrganizationName(name) === normalizeOrganizationName(o.name)));
+            const mapped = context.sourceMappings.find(m => m.sourceId === input.sourceId && m.entityType === "organization" && m.sourceKey === sourceKey)?.organizationId;
+            const fallback = context.organizations.filter(c => (o.type === "unknown" || c.type === "unknown" || c.type === o.type) &&
+              [c.nameJa, ...(c.aliases ?? [])].some(name => normalizeOrganizationName(name) === normalizeOrganizationName(o.name)));
             return [o.key, mapped ?? (fallback.length === 1 ? fallback[0].id : undefined)];
           }).filter(([, id]) => !!id) as Array<[string, string]>);
           const currentRaceMap = await this.db.currentRacePersonMap(input);
@@ -216,7 +216,7 @@ export class EventRunner {
             })),
           };
           const resolution: Resolution = { organizationMap, personMap, findings: [], changes: [], metrics: emptyMetrics() };
-          const result = await graph.invoke(snapshot.values?.membershipWork ? null : {
+          const result = await graph.invoke(snapshot.values?.batchId ? null : {
             batchId: batch.id, input: membershipInput, context, resolution, mode: task.mode,
           }, config);
           plan = await buildMembershipOnlyPlan(batch.id, result.input, result.context, result.resolution, task.mode, research, result.membership);

@@ -108,6 +108,7 @@ export async function normalizeOrganizations(
   light = false,
   overrides: Record<string, string> = {},
   forceReview: ReadonlySet<string> = new Set(),
+  recallContains = false,
 ): Promise<Resolution> {
   // 组织归一化先建立稳定映射，后续人物和 Membership 判断都依赖这个映射。
   const started = Date.now(),
@@ -148,7 +149,8 @@ export async function normalizeOrganizations(
       const recalled = ctx.organizations.filter(
         (o) =>
           (o.slug === org.slug ||
-            [o.nameJa, ...(o.aliases ?? [])].some(n => normalizeName(n).startsWith(name.slice(0, 2)))) &&
+            [o.nameJa, ...(o.aliases ?? [])].some(n => (normalizeName(n).startsWith(name.slice(0, 2)) ||
+              (recallContains && name.length >= 2 && normalizeName(n).includes(name))))) &&
           (org.type === "unknown" || o.type === org.type),
       );
       if (recalled.length && (light || recalled.length <= 8)) {
@@ -838,6 +840,8 @@ export function resolveMembershipRules(batchId: string, input: BatchInput, ctx: 
     }
     for (const hint of hints) {
       out.metrics.ruleDecisions++;
+      if (res.findings.some(f => f.code === "membership_organization_unresolved" &&
+          f.subjectRef === hint.organizationKey && f.status === "unresolved")) continue;
       const organizationId = res.organizationMap[hint.organizationKey] ??
         ctx.organizations.find((o) => normalizeOrganizationName(o.nameJa) === normalizeOrganizationName(
           input.organizations.find((x) => x.key === hint.organizationKey)?.name ?? "",
@@ -1488,7 +1492,11 @@ export async function buildMembershipOnlyPlan(
   const skipped = (agentKey: string): AgentResult => ({
     agentKey, skipped: true, findings: [], changes: [], metrics: emptyMetrics(),
   });
-  const changes = membership.changes;
+  const prerequisites: AgentResult = { agentKey: "membership_organizations", skipped: false,
+    findings: res.findings, changes: res.changes, metrics: res.metrics };
+  const agents = [prerequisites, membership];
+  const changes = [...res.changes, ...membership.changes];
+  const findings = [...res.findings, ...membership.findings];
   return {
     batchId,
     raceId: ctx.raceId,
@@ -1496,8 +1504,8 @@ export async function buildMembershipOnlyPlan(
     editionId: ctx.editionId,
     mode,
     changes,
-    findings: membership.findings,
-    agents: [skipped("normalization"), membership, skipped("person_facts")],
+    findings,
+    agents: [skipped("normalization"), ...agents, skipped("person_facts")],
     summary: {
       mode,
       agentMode: "membership_only",
@@ -1506,8 +1514,8 @@ export async function buildMembershipOnlyPlan(
       changes: changes.length,
       repairs: mode === "apply" ? changes.length : 0,
       plannedRepairs: changes.length,
-      unresolved: membership.findings.filter(f => f.status === "unresolved").length,
-      metrics: [ { agentKey: "membership", ...membership.metrics } ],
+      unresolved: findings.filter(f => f.status === "unresolved").length,
+      metrics: agents.map(a => ({ agentKey: a.agentKey, ...a.metrics })),
     },
   };
 }

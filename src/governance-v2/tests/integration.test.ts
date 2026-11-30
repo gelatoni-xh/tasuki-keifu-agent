@@ -849,3 +849,34 @@ test("association writer rejects an outdated plan even when profile version was 
   assert.equal((await pool.query('SELECT "registeredPrefecture" FROM public."Person" WHERE id=\'p\'')).rows[0].registeredPrefecture, "東京");
   assert.equal((await pool.query('SELECT count(*) FROM governance."BatchAttempt" WHERE status=\'superseded\'')).rows[0].count, "1");
 });
+
+test("standalone organization prerequisites persist atomically only in apply and recall prefixed schools", async () => {
+  await pool.query(`INSERT INTO public."Organization" (id,slug,"nameJa",type,"updatedAt") VALUES('prefixed','prefixed-school','架空県立青空高校','high_school',now())`);
+  for (const mode of ["dry_run", "apply"] as const) {
+    const input = manifestSchema.parse(manifest(`standalone-organizations-${mode}`, mode));
+    input.agentMode = "membership_only";
+    input.batches = input.batches.slice(0, 1);
+    input.batches[0].organizations = [{ key: "known", name: "青空高校", type: "high_school" },
+      { key: "new", name: "星海中学校", type: "junior_high_school" }];
+    const row = input.batches[0].rows[0];
+    row.organizationKey = undefined;
+    row.memberships = ["known", "new"].map(organizationKey => ({ organizationKey, type: "origin", endState: "unknown" }));
+    const id = await db.submit(input, store);
+    let calls = 0;
+    const report = await new EventRunner(db, store, saver, { writeEnabled: true, researcher: async r => {
+      calls++;
+      assert.equal(r.kind, "normalization_light");
+      const items = (r.context as { items: Array<{ itemKey: string; allowedIds: string[]; evidence: Array<{ key: string }> }> }).items;
+      assert.deepEqual(items[0].allowedIds, ["prefixed"]);
+      return { batchAnswer: { items: items.map(i => ({ itemKey: i.itemKey, verdict: "match", targetId: "prefixed", evidenceRefs: i.evidence.map(e => e.key), reason: "独立学校资料" })) }, evidence: [] };
+    } }).run(id);
+    assert.equal(report?.status, "completed");
+    assert.equal(calls, 1);
+    assert.equal((await pool.query(`SELECT count(*)::int n FROM public."Organization" WHERE "nameJa"='星海中学校'`)).rows[0].n, mode === "apply" ? 1 : 0);
+    assert.equal((await pool.query(`SELECT count(*)::int n FROM public."Membership" WHERE "organizationId"='prefixed'`)).rows[0].n, mode === "apply" ? 1 : 0);
+    const audit = (await pool.query(`SELECT metrics FROM governance."AgentExecution" WHERE "agentKey"='membership_organizations' ORDER BY "endedAt" DESC LIMIT 1`)).rows[0];
+    assert.equal(audit.metrics.membershipOrganizations.created, 1);
+    assert.equal(audit.metrics.membershipOrganizations.matched, 1);
+    assert.equal((await pool.query('SELECT count(*)::int n FROM public."RaceResult"')).rows[0].n, 0);
+  }
+});

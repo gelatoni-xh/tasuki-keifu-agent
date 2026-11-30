@@ -31,7 +31,7 @@ const clone = <T>(v: T): T => structuredClone(v);
 // Re-project a plan from immutable input and accepted decisions. Provisional creates,
 // aliases and references are replaced together, never patched onto an old plan.
 export async function projectNormalization(batchId: string, input: BatchInput, ctx: Context,
-  state: NormalizationState, metrics: Metrics, people: boolean): Promise<Resolution> {
+  state: NormalizationState, metrics: Metrics, people: boolean, recallContains = false): Promise<Resolution> {
   const replay: Researcher = async (r) => {
     state.requests[keyOf(r)] = r;
     if (r.kind === "person_identity" && input.rows.some(row => row.key === r.subjectRef &&
@@ -40,7 +40,7 @@ export async function projectNormalization(batchId: string, input: BatchInput, c
     return state.decisions[keyOf(r)] ?? { stopReason: "pending_normalization", evidence: [] };
   };
   const orgs = await normalizeOrganizations(batchId, input, ctx, replay, true, state.organizationOverrides,
-    new Set([...(state.pendingOrganizationKeys ?? []), ...Object.entries(state.decisions).filter(([key, d]) => key.startsWith("organization_identity:") && d.answer?.verdict === "distinct").map(([key]) => key.slice("organization_identity:".length))]));
+    new Set([...(state.pendingOrganizationKeys ?? []), ...Object.entries(state.decisions).filter(([key, d]) => key.startsWith("organization_identity:") && d.answer?.verdict === "distinct").map(([key]) => key.slice("organization_identity:".length))]), recallContains);
   const forceReview = new Set([...input.rows.filter(row => state.pendingOrganizationKeys?.includes(row.organizationKey ?? "")).map(row => row.key), ...state.issues.filter(i => ["unresolved", "research"].includes(i.suggestedAction) || i.issueType === "circular_evidence").flatMap(i => i.personKeys)]);
   const result = people ? await normalizePeople(batchId, input, ctx, orgs, replay, true, forceReview) : orgs;
   metrics.durationMs += result.metrics.durationMs;
