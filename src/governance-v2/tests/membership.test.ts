@@ -382,3 +382,126 @@ test("year-only contradictory input is reviewed and keep cannot dismiss genuine 
   const conflict = await governMemberships("b", input, ctx, res, async () => ({ evidence, answer: answer() }));
   assert.ok(conflict.findings.some(f => f.status === "unresolved"));
 });
+
+// Synthetic schools: these tests must not depend on a particular race's school list.
+async function organizationFixture() {
+  const f = fixture();
+  f.input.organizations = [{ key: "h", name: "青空高校", type: "high_school" }];
+  f.input.rows[0].organizationKey = undefined;
+  f.input.rows[0].memberships = [{ organizationKey: "h", type: "origin", endState: "unknown" }];
+  f.ctx.organizations = [];
+  f.res.organizationMap = {};
+  return f;
+}
+const { resolveMembershipOrganizations } = await import("../membership-organizations.js");
+const { buildMembershipOnlyPlan } = await import("../agents.js");
+
+test("standalone reliable school creation reaches Writer plan before membership", async () => {
+  const { input, ctx, res } = await organizationFixture();
+  const resolved = await resolveMembershipOrganizations("b", input, ctx, res, noResearch);
+  assert.deepEqual(resolved.personMap, res.personMap);
+  assert.deepEqual(resolved.metrics.membershipOrganizations, { considered: 1, matched: 0, created: 1, unresolved: 0 });
+  const plan = await buildMembershipOnlyPlan("b", input, ctx, resolved, "apply", noResearch);
+  assert.equal(plan.changes[0].operation.kind, "create_organization");
+  assert.ok(plan.changes.some(c => c.operation.kind === "source_mapping"));
+  assert.ok(plan.changes.some(c => c.operation.kind === "membership"));
+  assert.equal(plan.summary.unresolved, 0);
+  assert.ok(plan.agents.some(a => a.agentKey === "membership_organizations" && !a.skipped));
+});
+
+test("standalone never creates a school for an unknown person or unreliable source", async () => {
+  const { input, ctx, res } = await organizationFixture();
+  ctx.source.reliability = 2;
+  const held = await resolveMembershipOrganizations("b", input, ctx, res, noResearch);
+  const plan = await buildMembershipOnlyPlan("b", input, ctx, held, "dry_run", noResearch);
+  assert.equal(plan.changes.length, 0);
+  assert.equal(plan.summary.unresolved, 1);
+  assert.equal(plan.findings[0].code, "membership_organization_unresolved");
+  res.personMap = {};
+  assert.equal(await resolveMembershipOrganizations("b", input, ctx, res, noResearch), res);
+});
+
+test("standalone exact alias reuses organization without model calls", async () => {
+  const { input, ctx, res } = await organizationFixture();
+  ctx.organizations = [{ id: "h1", slug: "school", nameJa: "青空高等学校", type: "high_school" }];
+  const out = await resolveMembershipOrganizations("b", input, ctx, res, noResearch);
+  assert.equal(out.organizationMap.h, "h1");
+  assert.equal(out.changes.some(c => c.operation.kind === "create_organization"), false);
+});
+
+function triage(verdict: "match" | "unresolved"): Researcher {
+  return async r => {
+    assert.equal(r.kind, "normalization_light");
+    assert.equal(r.subjectRef, "organization");
+    const items = (r.context as { items: Array<{ itemKey: string; allowedIds: string[]; evidence: Array<{ key: string }> }> }).items;
+    return { batchAnswer: { items: items.map(i => ({ itemKey: i.itemKey, verdict,
+      targetId: verdict === "match" ? i.allowedIds[0] : null,
+      evidenceRefs: i.evidence.map(e => e.key), reason: "组织独立资料" })) }, evidence: [] };
+  };
+}
+
+test("prefixed school is only recalled and requires validated lightweight decision", async () => {
+  const { input, ctx, res } = await organizationFixture();
+  ctx.organizations = [{ id: "h1", slug: "school", nameJa: "架空県立青空高校", type: "high_school" }];
+  const out = await resolveMembershipOrganizations("b", input, ctx, res, triage("match"));
+  assert.equal(out.organizationMap.h, "h1");
+  assert.deepEqual(out.personMap, res.personMap);
+  assert.equal(out.metrics.membershipOrganizations?.created, 0);
+});
+
+test("ambiguous school uses web evidence without re-evaluating people", async () => {
+  const { input, ctx, res } = await organizationFixture();
+  ctx.organizations = ["甲県", "乙県"].map((p, i) => ({ id: `h${i}`, slug: `school-${i}`, nameJa: `${p}立青空高校`, type: "high_school" }));
+  let searches = 0;
+  const out = await resolveMembershipOrganizations("b", input, ctx, res, async (r, m) => {
+    if (r.kind === "normalization_light") return triage("unresolved")(r, m);
+    searches++;
+    assert.equal(r.kind, "organization_identity");
+    assert.equal(r.allowNetwork, true);
+    assert.ok(!JSON.stringify(r.context).includes('"personMap"'));
+    return { answer: answer({ verdict: "match", targetId: "h1" }), evidence };
+  });
+  assert.equal(searches, 1);
+  assert.equal(out.organizationMap.h, "h1");
+  assert.deepEqual(out.personMap, res.personMap);
+});
+
+test("unresolved or budget-limited school does not silently create a duplicate", async () => {
+  for (const budget of [false, true]) {
+    const { input, ctx, res } = await organizationFixture();
+    ctx.organizations = [{ id: "h1", slug: "school", nameJa: "架空県立青空高校", type: "high_school" }];
+    const out = await resolveMembershipOrganizations("b", input, ctx, res, async (r, m) =>
+      r.kind === "normalization_light" ? triage("unresolved")(r, m) :
+        budget ? { stopReason: "research_budget_exhausted", evidence: [] } : { answer: answer({ verdict: "unresolved", evidence: [] }), evidence: [] });
+    assert.equal(out.organizationMap.h, undefined);
+    assert.equal(out.changes.length, 0);
+    const plan = await buildMembershipOnlyPlan("b", input, ctx, out, "apply", noResearch);
+    assert.equal(plan.changes.length, 0);
+    assert.equal(plan.summary.unresolved, 1);
+  }
+});
+
+test("standalone prerequisite technical errors propagate and checkpoint resumes without repeated research", async () => {
+  const { input, ctx, res } = await organizationFixture();
+  ctx.organizations = [{ id: "h1", slug: "school", nameJa: "架空県立青空高校", type: "high_school" }];
+  await assert.rejects(resolveMembershipOrganizations("b", input, ctx, res, async () => { throw new Error("upstream offline"); }), /upstream offline/);
+  let calls = 0;
+  const graph = buildMembershipGraph({ resolveOrganizations: true, checkpointer: new MemorySaver(),
+    research: async (r, m) => { calls++; return triage("match")(r, m); } });
+  const config = { configurable: { thread_id: "standalone-org" }, interruptAfter: ["resolve_membership_organizations" as const] };
+  await graph.invoke({ batchId: "b", input, context: ctx, resolution: res, mode: "dry_run" }, config);
+  const out = await graph.invoke(null, { configurable: config.configurable });
+  assert.equal(calls, 1);
+  assert.equal(out.resolution.organizationMap.h, "h1");
+});
+
+test("standalone web decisions reject foreign targets and missing evidence", async () => {
+  for (const foreign of [true, false]) {
+    const { input, ctx, res } = await organizationFixture();
+    ctx.organizations = [{ id: "h1", slug: "school", nameJa: "架空県立青空高校", type: "high_school" }];
+    await assert.rejects(resolveMembershipOrganizations("b", input, ctx, res, async (r, m) =>
+      r.kind === "normalization_light" ? triage("unresolved")(r, m) :
+        { answer: answer({ verdict: "match", targetId: foreign ? "foreign" : "h1" }), evidence: foreign ? evidence : [] }),
+    foreign ? /foreign target/ : /missing URL\/quote evidence/);
+  }
+});

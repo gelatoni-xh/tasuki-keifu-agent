@@ -343,6 +343,7 @@ export type Metrics = {
   organizationResearch?: Array<{ subjectRef: string; candidateCount: number; eligibility: "unresolved_light" | "cross_check_conflict"; result: string }>;
   normalizationSummary?: { crossCheckIssues: number; organizationCorrections: number; affectedPeople: number; reassessedPeople: number; affectedPeopleResolved: number };
   normalizationWarnings?: Array<{ itemKey: string; code: string; ignoredTargetId: string; evidenceRefs?: string[]; reason?: string }>;
+  membershipOrganizations?: { considered: number; matched: number; created: number; unresolved: number };
   membershipResearchPeople?: number;
   membershipConflictFindings?: number;
   membershipRowsConsidered?: number;

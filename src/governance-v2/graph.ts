@@ -1,3 +1,4 @@
+import { resolveMembershipOrganizations } from "./membership-organizations.js";
 // 修改节点、连线或路由时，主动提醒用户核对主站观测页的三语 Graph 图例。
 // 阶段性改动可暂缓同步；先确认计划发布的流程版本，再更新公开图并核对实际 diff。
 import {
@@ -49,6 +50,7 @@ export const graphNodeNames = [
   "prepare_cross_check", "normalization_cross_check", "validate_cross_check", "organization_adjudication",
   "organization_network_research", "affected_person_reassessment", "normalization_deep_research", "finalize_normalization",
   "govern_membership",
+  "resolve_membership_organizations",
   "prepare_membership_context", "membership_deduplication", "membership_rules",
   "membership_timeline", "collect_membership_conflicts",
   "membership_deep_research", "validate_membership_decisions", "finalize_membership",
@@ -77,6 +79,7 @@ export function route_person_facts_agent(
     : "aggregate_governance_result";
 }
 export function buildMembershipGraph(deps: {
+  resolveOrganizations?: boolean;
   research: Researcher;
   checkpointer?: BaseCheckpointSaver;
   onNode?: (name: string) => Promise<void>;
@@ -89,6 +92,9 @@ export function buildMembershipGraph(deps: {
     return result;
   };
   return new StateGraph(State)
+    .addNode("resolve_membership_organizations", node("resolve_membership_organizations", async s => ({
+      resolution: await resolveMembershipOrganizations(s.batchId, s.input, s.context, s.resolution, deps.research),
+    })))
     .addNode("prepare_membership_context", node("prepare_membership_context", s => ({
       membershipWork: prepareMembershipContext(s.input, s.context, s.resolution),
     })))
@@ -113,7 +119,8 @@ export function buildMembershipGraph(deps: {
     .addNode("finalize_membership", node("finalize_membership", s => ({
       membership: finalizeMemberships(s.batchId, s.context, s.membershipWork),
     })))
-    .addEdge(START, "prepare_membership_context")
+    .addConditionalEdges(START, () => deps.resolveOrganizations ? "resolve_membership_organizations" : "prepare_membership_context", ["resolve_membership_organizations", "prepare_membership_context"])
+    .addEdge("resolve_membership_organizations", "prepare_membership_context")
     .addEdge("prepare_membership_context", "membership_deduplication")
     .addEdge("membership_deduplication", "membership_rules")
     .addEdge("membership_rules", "membership_timeline")
