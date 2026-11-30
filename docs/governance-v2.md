@@ -55,6 +55,9 @@ unitType 支持 leg/heat/group；sequence 非负且任务内唯一，按数字�
 
 组织 key、行 key 任务批内分别唯一，所属引用必须在该批 organizations 里。结构损坏直接报错，不静默丢行。业务疑难允许未知日期、空 PB、未知组织类型；unresolved 不阻断有效输入导入。已撤回的第 103 回箱根预选数据仍不允许导入。
 
+PB 规则：身份已解决、同项目成绩可解析且来源可靠度至少为 3 时，空值补齐，已有可比较 PB 仅在新成绩更快时更新；不要求新来源评级不低于旧来源，也不因资料日期较旧拒绝更快成绩。同批多个候选只保留最快值。相同或更慢正常跳过；来源缺失或低于门槛、成绩无法解析、现有 PB 无法比较仍输出 unresolved。来源与变更审计照常保留。
+
+
 Membership 可填 grade、startDate/endDate、endState。日期格式 YYYY-MM-DD；endState 默认为 unknown；当前仍在所属中的关系使用 `endState=ongoing`，`endDate` 保持为空，不能把“截至现在”写成一个结束日期。来源行没有显式 `memberships` 时，已确认的初中、高中、大学和实业团组织也会由参赛组织生成一条 Membership 观察；没有日期时先写入空日期记录，再用已有不重叠履历推理可解释的时间窗口。Club、company、unknown、地方代表和选拔队不自动生成 Membership。DNS 不代表实际出场，但只要来源给出了已确认学校或实业团，仍进入 Membership 治理。普通职业团体/俱乐部不默认互斥；有明确业务依据时提供 exclusivityGroup=employment/team_registration。同一人物、同一组织、同一关系类型且时间和关系字段完全相同的重复 Membership 自动去重，不进入 unresolved；日期或关系字段不同的多段履历才升级复核。
 
 ### 实业团身份归一规则（2026-11-18）

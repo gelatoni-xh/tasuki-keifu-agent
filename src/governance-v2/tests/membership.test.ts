@@ -189,6 +189,13 @@ test("unreliable or incomparable PB candidates are unresolved; slower marks are 
   ctx.pbs = [{ id: "pb", personId: "p", discipline: "m10000", mark: "28:00", markMillis: 1_680_000, reliability: 5, updatedAt: "2025-01-01" }];
   input.rows[0].pbs = [{ discipline: "m10000", mark: "27:00", sourceId: "s" }];
 
+  const trustedUpdate = verifyFacts("b", input, ctx, res);
+  assert.equal(trustedUpdate.findings.length, 0);
+  assert.equal(trustedUpdate.changes.length, 1);
+  const plan = buildPersonFactsOnlyPlan("b", input, ctx, res, "dry_run", trustedUpdate);
+  assert.equal(plan.summary.unresolved, 0);
+
+  ctx.sources[0].reliability = 2;
   const blockedUpdate = verifyFacts("b", input, ctx, res);
   assert.equal(blockedUpdate.findings.length, 1);
   assert.equal(blockedUpdate.findings[0].code, "insufficient_evidence");
