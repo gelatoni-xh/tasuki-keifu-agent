@@ -6,7 +6,7 @@ import type { PoolClient } from "pg";
 import { MemorySaver } from "@langchain/langgraph";
 import { normalizePeople, governMemberships, buildPlan } from "../agents.js";
 import { buildBatchGraph } from "../graph.js";
-import { manifestSchema, CONTRACT_VERSION, emptyMetrics, type Context } from "../contracts.js";
+import { manifestSchema, CONTRACT_VERSION, emptyMetrics, type Change, type Context } from "../contracts.js";
 import type { Researcher, ResearchRequest } from "../research.js";
 
 function input() {
@@ -45,6 +45,33 @@ test("ekiden snapshot-only teams retain all individual results without organizat
     assert.equal(result.organizationId, undefined);
   }
   assert.throws(() => buildPlan("batch", data, context(), { ...resolution, organizationMap: {} }, emptyAgent("membership"), emptyAgent("person_facts"), "apply"), /requires a normalized organization/);
+});
+test("identity-unresolved rows do not create people or race results, while membership conflicts do not block results", () => {
+  const data = input();
+  const resolution = {
+    organizationMap: { o: "o1" },
+    personMap: { a: "gov_temporary", b: "pb" },
+    findings: [
+      { key: "identity:a", code: "identity_unresolved", subjectRef: "a", severity: "serious" as const,
+        status: "unresolved" as const, reason: "身份待确认", evidence: [] },
+      { key: "membership:b", code: "membership_unresolved", subjectRef: "pb", severity: "warning" as const,
+        status: "unresolved" as const, reason: "履历日期冲突", evidence: [] },
+    ],
+    changes: [{
+      key: "create:temporary", idempotencyKey: "temporary", operation: {
+        kind: "create_person" as const,
+        entity: { id: "gov_temporary", slug: "person-gov_temporary", displayNameJa: "選手a" },
+      }, expectedVersions: {}, reason: "临时人物", evidence: [], agentKey: "normalization",
+    } satisfies Change],
+    metrics: emptyMetrics(),
+  };
+  const emptyAgent = (agentKey: string) => ({ agentKey, skipped: true, findings: [], changes: [], metrics: emptyMetrics() });
+  const plan = buildPlan("batch", data, context(), resolution, emptyAgent("membership"), emptyAgent("person_facts"), "apply");
+  assert.equal(plan.changes.some(c => c.operation.kind === "create_person" && c.operation.entity.id === "gov_temporary"), false);
+  assert.equal(plan.changes.some(c => c.operation.kind === "race_result" && c.operation.row.key === "a"), false);
+  assert.equal(plan.changes.some(c => c.operation.kind === "race_result" && c.operation.row.key === "b"), true);
+  assert.equal(plan.summary.plannedRows, 2);
+  assert.equal(plan.summary.unresolved, 2);
 });
 test("person graph plans compact kanji names and preserves non-kanji separators", async () => {
   const data = input();
