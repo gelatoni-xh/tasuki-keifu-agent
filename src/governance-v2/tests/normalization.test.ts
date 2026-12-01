@@ -48,6 +48,7 @@ test("ekiden snapshot-only teams retain all individual results without organizat
 });
 test("identity-unresolved rows do not create people or race results, while membership conflicts do not block results", () => {
   const data = input();
+  data.rows[0].sourceKey = "official:a";
   const resolution = {
     organizationMap: { o: "o1" },
     personMap: { a: "gov_temporary", b: "pb" },
@@ -62,12 +63,17 @@ test("identity-unresolved rows do not create people or race results, while membe
         kind: "create_person" as const,
         entity: { id: "gov_temporary", slug: "person-gov_temporary", displayNameJa: "選手a" },
       }, expectedVersions: {}, reason: "临时人物", evidence: [], agentKey: "normalization",
+    }, {
+      key: "mapping:temporary", idempotencyKey: "mapping", operation: {
+        kind: "source_mapping" as const, entityType: "person" as const, sourceKey: "official:a", targetId: "gov_temporary",
+      }, expectedVersions: {}, reason: "来源映射", evidence: [], agentKey: "normalization",
     } satisfies Change],
     metrics: emptyMetrics(),
   };
   const emptyAgent = (agentKey: string) => ({ agentKey, skipped: true, findings: [], changes: [], metrics: emptyMetrics() });
   const plan = buildPlan("batch", data, context(), resolution, emptyAgent("membership"), emptyAgent("person_facts"), "apply");
   assert.equal(plan.changes.some(c => c.operation.kind === "create_person" && c.operation.entity.id === "gov_temporary"), false);
+  assert.equal(plan.changes.some(c => c.operation.kind === "source_mapping" && c.operation.sourceKey === "official:a"), false);
   assert.equal(plan.changes.some(c => c.operation.kind === "race_result" && c.operation.row.key === "a"), false);
   assert.equal(plan.changes.some(c => c.operation.kind === "race_result" && c.operation.row.key === "b"), true);
   assert.equal(plan.summary.plannedRows, 2);
