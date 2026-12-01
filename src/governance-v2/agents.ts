@@ -1360,6 +1360,17 @@ export function buildPlan(
   mode: Manifest["mode"],
 ): Plan {
   // Plan 是 graph 与 writer 之间的稳定契约：它描述拟议变更，但不执行业务副作用。
+  const identityBlockedRows = new Set(res.findings
+    .filter(f => f.status === "unresolved" &&
+      ["identity_unresolved", "mapping_conflict", "circular_evidence"].includes(f.code))
+    .map(f => f.subjectRef));
+  const blockedTemporaryIds = new Set([...identityBlockedRows]
+    .map(key => res.personMap[key])
+    .filter((id): id is string => !!id && id.startsWith("gov_")));
+  const confirmedPersonIds = new Set(input.rows
+    .filter(row => !identityBlockedRows.has(row.key))
+    .map(row => res.personMap[row.key])
+    .filter((id): id is string => !!id));
   const normalization: AgentResult = {
     agentKey: "normalization",
     skipped: false,
@@ -1367,7 +1378,7 @@ export function buildPlan(
     changes: res.changes,
     metrics: res.metrics,
   };
-  const results = input.rows.map((row) =>
+  const results = input.rows.filter(row => !identityBlockedRows.has(row.key)).map((row) =>
     change(
       batchId,
       `result:${row.key}`,
@@ -1414,7 +1425,10 @@ export function buildPlan(
   const agents = [normalization, membership, facts],
     changes = [
       ...new Map(
-        [...agents.flatMap((a) => a.changes), ...results, ...teams].map((c) => [
+        [...agents.flatMap((a) => a.changes), ...results, ...teams]
+          .filter(c => c.operation.kind !== "create_person" ||
+            !blockedTemporaryIds.has(c.operation.entity.id) || confirmedPersonIds.has(c.operation.entity.id))
+          .map((c) => [
           c.key,
           c,
         ]),
