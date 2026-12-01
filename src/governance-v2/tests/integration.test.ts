@@ -168,10 +168,18 @@ test("two batches atomically import, improve existing high school, preserve bett
   assert.equal(
     (
       await pool.query(
-        'SELECT "markMillis" FROM public."PersonalBest" WHERE id=\'pb\'',
+        'SELECT "markMillis","achievedOn" FROM public."PersonalBest" WHERE id=\'pb\'',
       )
     ).rows[0].markMillis,
     1680000,
+  );
+  assert.equal(
+    (
+      await pool.query(
+        'SELECT "achievedOn" FROM public."PersonalBest" WHERE id=\'pb\'',
+      )
+    ).rows[0].achievedOn.toISOString().slice(0, 10),
+    "2024-11-01",
   );
   assert.equal(
     (

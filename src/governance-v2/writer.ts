@@ -334,7 +334,7 @@ export class BusinessWriter {
         entityId = old?.id ?? stableId("pb", op.personId, op.discipline);
         before = old ?? null;
         await c.query(
-          'INSERT INTO public."PersonalBest" (id,"personId",discipline,mark,"markMillis","sourceId","updatedAt") VALUES($1,$2,$3,$4,$5,$6,clock_timestamp()) ON CONFLICT(id) DO UPDATE SET mark=EXCLUDED.mark,"markMillis"=EXCLUDED."markMillis","sourceId"=EXCLUDED."sourceId","updatedAt"=clock_timestamp()',
+          'INSERT INTO public."PersonalBest" (id,"personId",discipline,mark,"markMillis","sourceId","achievedOn","updatedAt") VALUES($1,$2,$3,$4,$5,$6,$7,clock_timestamp()) ON CONFLICT(id) DO UPDATE SET mark=EXCLUDED.mark,"markMillis"=EXCLUDED."markMillis","sourceId"=EXCLUDED."sourceId","achievedOn"=COALESCE(EXCLUDED."achievedOn",public."PersonalBest"."achievedOn"),"updatedAt"=clock_timestamp()',
           [
             entityId,
             op.personId,
@@ -342,6 +342,7 @@ export class BusinessWriter {
             op.mark,
             op.markMillis,
             op.sourceId,
+            op.achievedOn ?? null,
           ],
         );
         await c.query(

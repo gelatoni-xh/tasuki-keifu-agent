@@ -1337,6 +1337,7 @@ export function verifyFacts(
               mark: pb.mark,
               markMillis: mark!,
               sourceId: source.id,
+              ...(ctx.raceDate ? { achievedOn: ctx.raceDate } : {}),
             },
             "person_facts",
             "同项目可比且来源可信的更好 PB",
