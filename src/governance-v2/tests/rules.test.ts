@@ -150,7 +150,20 @@ test("person facts select the fastest trusted PB across sources without rating c
   assert.equal(empty.changes.length, 1);
   assert.equal(empty.findings.length, 0);
 });
-
+test("PB changes carry the race date from graph context", async () => {
+  const input = batchInputSchema.parse({
+    unitType: "group",
+    unitKey: "1",
+    sequence: 0,
+    sourceId: "s",
+    raceSlug: "race",
+    organizations: [],
+    rows: [{ key: "r", name: "選手", pbs: [{ discipline: "m10000", mark: "28:30.00" }] }],
+  });
+  const result = verifyFacts("batch", input, { ...ctx, raceDate: "2026-11-21" }, { ...res, personMap: { r: "p" } });
+  assert.equal(result.changes[0]?.operation.kind, "personal_best");
+  assert.equal((result.changes[0]?.operation as { achievedOn?: string }).achievedOn, "2026-11-21");
+});
 test("manifest rejects duplicate units and accepts the reopened qualifier", () => {
   const batch = batchInputSchema.parse({
     unitType: "leg",

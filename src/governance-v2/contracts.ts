@@ -281,6 +281,7 @@ export type Operation =
       mark: string;
       markMillis: number;
       sourceId: string;
+      achievedOn?: string;
     }
   | {
       kind: "race_result";
