@@ -1367,6 +1367,9 @@ export function buildPlan(
   const blockedTemporaryIds = new Set([...identityBlockedRows]
     .map(key => res.personMap[key])
     .filter((id): id is string => !!id && id.startsWith("gov_")));
+  const blockedSourceKeys = new Set(input.rows
+    .filter(row => identityBlockedRows.has(row.key))
+    .map(row => row.sourceKey ?? `${input.raceSlug}:${row.key}`));
   const confirmedPersonIds = new Set(input.rows
     .filter(row => !identityBlockedRows.has(row.key))
     .map(row => res.personMap[row.key])
@@ -1428,6 +1431,8 @@ export function buildPlan(
         [...agents.flatMap((a) => a.changes), ...results, ...teams]
           .filter(c => c.operation.kind !== "create_person" ||
             !blockedTemporaryIds.has(c.operation.entity.id) || confirmedPersonIds.has(c.operation.entity.id))
+          .filter(c => c.operation.kind !== "source_mapping" ||
+            c.operation.entityType !== "person" || !blockedSourceKeys.has(c.operation.sourceKey))
           .map((c) => [
           c.key,
           c,
