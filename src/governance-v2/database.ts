@@ -550,3 +550,34 @@ export class GovernanceDB {
     }
   }
 }
+
+export async function cleanupExpiredCheckpoints(
+  pool: Pool,
+  saver: { deleteThread(threadId: string): Promise<void> },
+  retentionDays = 7,
+): Promise<{ deletedThreads: number; retentionDays: number }> {
+  const days = Math.max(1, Math.floor(retentionDays));
+  // Only delete completed/superseded threads that still have rows in checkpoints;
+  // always preserve failed or running batch checkpoints for recovery.
+  const old = (
+    await pool.query(
+      `SELECT DISTINCT a."graphThreadId"
+       FROM governance."BatchAttempt" a
+       JOIN governance."GovernanceBatch" b ON b.id = a."batchId"
+       JOIN governance."EventImportTask" t ON t.id = b."eventTaskId"
+       WHERE a.status IN ('succeeded', 'superseded')
+         AND EXISTS (
+           SELECT 1 FROM governance_checkpoint.checkpoints cp
+           WHERE cp.thread_id = a."graphThreadId"
+         )
+         AND (
+           (t.status IN ('completed', 'completed_with_unresolved') AND t."completedAt" < now() - $1 * interval '1 day')
+           OR (b.status IN ('completed', 'completed_with_unresolved') AND b."completedAt" < now() - $1 * interval '1 day')
+           OR (a.status = 'superseded' AND a."endedAt" < now() - $1 * interval '1 day')
+         )`,
+      [days],
+    )
+  ).rows;
+  for (const row of old) await saver.deleteThread(row.graphThreadId);
+  return { deletedThreads: old.length, retentionDays: days };
+}

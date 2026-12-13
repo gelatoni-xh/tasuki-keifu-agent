@@ -124,7 +124,7 @@ worker 通过数据库租约领取任务，赛事内严格串行。有限技术�
 
 远端部署复用 `docker-compose.prod.yml`；`deploy/governance-v2.env.example` 是环境变量模板，实际 `.env.governance` 不入库。邮件 worker 保留 `mail` profile，初次部署不启用。单机 Compose worker 有 256 MiB 容器内存上限；如果复杂真实任务触发 OOM，应停止后重新评估容量/批大小，不要直接移除 host memory safeguards。
 
-checkpoint 默认只清理完成 7 天后的成功/过时 attempt；失败任务恢复点保留。原始输入、审计和通知不自动清理，上线前明确保留/备份策略。
+checkpoint 默认在常驻 worker 空闲时每日自动清理已完成超过 7 天的成功/过时 attempt（也可随时手工执行 `cleanup-checkpoints`）；失败任务和运行中批次的恢复点保留。只读 `Context` 在运行时缓存在闭包内存中，不序列化写入 `governance_checkpoint` 表以控制存储体积。原始输入、审计和通知不自动清理，上线前明确保留/备份策略。
 
 ## 验证
 

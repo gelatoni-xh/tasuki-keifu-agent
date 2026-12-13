@@ -7,6 +7,7 @@ import path from "node:path";
 import { Pool } from "pg";
 import { PostgresSaver } from "@langchain/langgraph-checkpoint-postgres";
 import {
+  cleanupExpiredCheckpoints,
   GovernanceDB,
   LeaseLostError,
   createGovernancePool,
@@ -1216,4 +1217,89 @@ test("#20 and #23 SQL loadContext recalls foreign Katakana↔Latin and single-ch
   assert.equal(snapRow?.organizationId, null);
   assert.equal(snapRow?.organizationNameSnapshot, "地域市民ランナーズ");
   assert.equal((await pool.query('SELECT count(*)::int n FROM public."Membership" WHERE "organizationId"=\'u\'')).rows[0].n, 2);
+});
+
+test("checkpoints omit read-only context blobs, resume cleanly, and cleanupExpiredCheckpoints removes expired completed threads while keeping failed ones", async () => {
+  await pool.query('TRUNCATE governance_checkpoint.checkpoints, governance_checkpoint.checkpoint_blobs, governance_checkpoint.checkpoint_writes');
+
+  // 1. Run full, membership_only, and person_facts_only batches and verify ZERO `context` blobs/writes are persisted.
+  const fullId = await db.submit(manifest("slim-cp-full"), new InlinePayloadStore());
+  assert.equal(
+    (await new EventRunner(db, new InlinePayloadStore(), saver, { writeEnabled: true, researcher: noResearch }).run(fullId))?.status,
+    "completed",
+  );
+  const memInput = manifestSchema.parse(manifest("slim-cp-membership"));
+  memInput.agentMode = "membership_only";
+  memInput.batches = memInput.batches.slice(0, 1);
+  const memId = await db.submit(memInput, new InlinePayloadStore());
+  assert.equal(
+    (await new EventRunner(db, new InlinePayloadStore(), saver, { writeEnabled: true, researcher: noResearch }).run(memId))?.status,
+    "completed",
+  );
+  const factsInput = manifestSchema.parse(manifest("slim-cp-facts"));
+  factsInput.agentMode = "person_facts_only";
+  factsInput.batches = factsInput.batches.slice(0, 1);
+  const factsId = await db.submit(factsInput, new InlinePayloadStore());
+  assert.equal(
+    (await new EventRunner(db, new InlinePayloadStore(), saver, { writeEnabled: true, researcher: noResearch }).run(factsId))?.status,
+    "completed",
+  );
+
+  assert.equal(
+    (await pool.query(`SELECT count(*)::int n FROM governance_checkpoint.checkpoint_blobs WHERE channel='context'`)).rows[0].n,
+    0,
+    "read-only Context must not be serialized into checkpoint_blobs",
+  );
+  assert.equal(
+    (await pool.query(`SELECT count(*)::int n FROM governance_checkpoint.checkpoint_writes WHERE channel='context'`)).rows[0].n,
+    0,
+    "read-only Context must not be serialized into checkpoint_writes",
+  );
+
+  // 2. Multi-batch task where batch 1 completes and batch 2 fails: batch 1's succeeded checkpoint expires while batch 2's failed checkpoint is preserved!
+  const partialInput = manifestSchema.parse(manifest("slim-cp-partial-fail"));
+  const partialId = await db.submit(partialInput, new InlinePayloadStore());
+  let failOnce = true;
+  await assert.rejects(
+    new EventRunner(db, new InlinePayloadStore(), saver, {
+      writeEnabled: true,
+      researcher: noResearch,
+      maxAttempts: 1,
+      beforeApply: async () => {
+        if (failOnce) {
+          failOnce = false;
+          return;
+        }
+        throw new Error("Simulated batch 2 failure");
+      },
+    }).run(partialId),
+    /Simulated batch 2 failure/,
+  );
+
+  // Age all timestamps beyond 7 days to test cleanupExpiredCheckpoints.
+  await pool.query(
+    `UPDATE governance."EventImportTask" SET "completedAt"=now()-interval '10 days' WHERE "completedAt" IS NOT NULL`,
+  );
+  await pool.query(
+    `UPDATE governance."GovernanceBatch" SET "completedAt"=now()-interval '10 days' WHERE "completedAt" IS NOT NULL`,
+  );
+  await pool.query(
+    `UPDATE governance."BatchAttempt" SET "endedAt"=now()-interval '10 days' WHERE "endedAt" IS NOT NULL`,
+  );
+
+  const beforeObsCount = (await pool.query('SELECT count(*)::int n FROM governance."AgentExecution"')).rows[0].n;
+  const cleaned = await cleanupExpiredCheckpoints(pool, saver, 7);
+  // 2 (full) + 1 (membership_only) + 1 (person_facts_only) + 1 (succeeded batch 1 of partialId) = 5 threads deleted.
+  assert.equal(cleaned.deletedThreads, 5);
+  assert.equal(cleaned.retentionDays, 7);
+  // Failed batch 2 checkpoint MUST still exist for retry/recovery!
+  const remainingThreads = (await pool.query('SELECT DISTINCT thread_id FROM governance_checkpoint.checkpoints')).rows;
+  assert.equal(remainingThreads.length, 1);
+  // Running cleanup again immediately should be a no-op (EXISTS filter skips already-deleted threads).
+  assert.equal((await cleanupExpiredCheckpoints(pool, saver, 7)).deletedThreads, 0);
+  // Observability data in governance.* MUST be 100% untouched.
+  assert.equal(
+    (await pool.query('SELECT count(*)::int n FROM governance."AgentExecution"')).rows[0].n,
+    beforeObsCount,
+  );
 });

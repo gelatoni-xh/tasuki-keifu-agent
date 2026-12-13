@@ -5,7 +5,11 @@ import { manifestSchema } from "./contracts.js";
 import { positiveInteger, nonNegative } from "./config.js";
 import { readFile } from "node:fs/promises";
 import { PostgresSaver } from "@langchain/langgraph-checkpoint-postgres";
-import { GovernanceDB, createGovernancePool } from "./database.js";
+import {
+  cleanupExpiredCheckpoints,
+  createGovernancePool,
+  GovernanceDB,
+} from "./database.js";
 import { DirectoryPayloadStore, InlinePayloadStore } from "./storage.js";
 import { EventRunner } from "./runner.js";
 import { executeResolutionFile } from "./resolver.js";
@@ -89,17 +93,10 @@ async function main() {
       const days = positiveInteger(
         process.env.GOVERNANCE_CHECKPOINT_RETENTION_DAYS,
         7,
+        365,
       );
-      const old = (
-        await pool.query(
-          'SELECT a."graphThreadId" FROM governance."BatchAttempt" a JOIN governance."GovernanceBatch" b ON b.id=a."batchId" JOIN governance."EventImportTask" t ON t.id=b."eventTaskId" WHERE t.status IN (\'completed\',\'completed_with_unresolved\') AND t."completedAt"<now()-$1*interval \'1 day\' AND a.status IN (\'succeeded\',\'superseded\')',
-          [days],
-        )
-      ).rows;
-      for (const row of old) await saver.deleteThread(row.graphThreadId);
-      console.log(
-        JSON.stringify({ deletedThreads: old.length, retentionDays: days }),
-      );
+      const result = await cleanupExpiredCheckpoints(pool, saver, days);
+      console.log(JSON.stringify(result));
       return;
     }
     if (command === "status") {
@@ -192,11 +189,23 @@ async function main() {
         2,
         5,
       );
+      const checkpointRetentionDays = positiveInteger(
+        process.env.GOVERNANCE_CHECKPOINT_RETENTION_DAYS,
+        7,
+        365,
+      );
+      const checkpointCleanupIntervalMs = positiveInteger(
+        process.env.GOVERNANCE_CHECKPOINT_CLEANUP_INTERVAL_MS,
+        24 * 60 * 60 * 1000,
+        7 * 24 * 60 * 60 * 1000,
+      );
       if (command === "worker")
         console.info(JSON.stringify({
           event: "governance_worker_config",
           researchTimeoutMs,
           researchConcurrency,
+          checkpointRetentionDays,
+          checkpointCleanupIntervalMs,
           logicalRequestBudget: "unlimited",
           maxResearchAttempts: 3,
         }));
@@ -230,14 +239,48 @@ async function main() {
       process.once("SIGINT", () => {
         stopped = true;
       });
+      let lastCheckpointCleanupAt = 0;
       while (!stopped) {
+        let processed = false;
         try {
           const report = await runner.run();
-          if (report) console.log(JSON.stringify(report));
+          if (report) {
+            processed = true;
+            console.log(JSON.stringify(report));
+          }
         } catch {
           console.error(
             "Task failed; persisted for inspection and explicit retry.",
           );
+        }
+        if (
+          !stopped &&
+          !processed &&
+          Date.now() - lastCheckpointCleanupAt >= checkpointCleanupIntervalMs
+        ) {
+          lastCheckpointCleanupAt = Date.now();
+          try {
+            const cleaned = await cleanupExpiredCheckpoints(
+              pool,
+              saver,
+              checkpointRetentionDays,
+            );
+            if (cleaned.deletedThreads > 0) {
+              console.info(
+                JSON.stringify({
+                  event: "governance_checkpoint_cleanup",
+                  ...cleaned,
+                }),
+              );
+            }
+          } catch (error) {
+            console.warn(
+              JSON.stringify({
+                event: "governance_checkpoint_cleanup_failed",
+                error: error instanceof Error ? error.message : String(error),
+              }),
+            );
+          }
         }
         if (!stopped) await new Promise((resolve) => setTimeout(resolve, 2000));
       }
