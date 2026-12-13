@@ -1,6 +1,6 @@
 import type { BatchInput, Context, Resolution } from "./contracts.js";
 import type { NormalizationState } from "./normalization.js";
-import { normalizeName, normalizeOrganizationName, normalizeSearchName } from "./rules.js";
+import { isPersonRecallMatch, normalizeName, normalizeOrganizationName } from "./rules.js";
 
 // Relevance is recall, never an identity verdict: retain conflicting same-name
 // people and every candidate already considered by the normalization stages.
@@ -20,8 +20,7 @@ export function buildCrossCheckInput(input: BatchInput, ctx: Context,
       evidence: d?.evidence ?? [], stopReason: d?.stopReason };
   });
   const rows = input.rows.map(row => {
-    const names = [row.name, row.kana, row.roman].filter((n): n is string => !!n).map(normalizeSearchName);
-    const candidates = ctx.people.filter(p => [p.displayNameJa, p.displayNameKana, ...(p.aliases ?? [])].some(n => !!n && names.includes(normalizeSearchName(n))));
+    const candidates = ctx.people.filter(p => isPersonRecallMatch(row, p));
     candidates.forEach(p => peopleIds.add(p.id));
     return { ...row, evidenceRef: `source:${row.key}`, provisionalPersonId: resolution.personMap[row.key], candidateIds: candidates.map(p => p.id),
       identityRule: resolution.metrics.normalizationRuleMatches?.find(m => m.subjectRef === row.key) };

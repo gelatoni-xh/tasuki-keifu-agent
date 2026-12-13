@@ -8,7 +8,7 @@
 
 1. The competition, edition, Race records, and Source must already exist in the main site database. This service does not create event shells or call the legacy race-import writer.
 2. A task contains one or more explicit batches. Each batch specifies `unitType` (`leg`, `heat`, or `group`), `unitKey`, `sequence`, `raceSlug`, and source data.
-3. Deterministic rules handle explainable normalization and matching first. Remaining identity questions go through one lightweight whole-batch normalization pass, followed by gated research with bounded per-request retries. A cross-check reviews organization and person decisions for contradictions. If independent organization evidence changes a mapping, only affected people are reassessed once; the graph does not loop. DNS stays a result status (not proof of starting) and follows the same governance path as regular rows.
+3. Deterministic rules handle explainable normalization and matching first (`unknown` organizations first look up a unique matching formal organization by exact normalized name/alias before falling back to race-result snapshots); zero-dispute rule-only batches bypass `normalization_cross_check` LLM calls. Remaining identity questions go through lightweight whole-batch normalization (with automatic chunking for large batches plus recall-only foreign-name Katakana↔Latin and single-kanji typo matching), followed by gated research with bounded per-request retries and bounded per-entity concurrency (`GOVERNANCE_RESEARCH_CONCURRENCY`, default `2`, max `5`). A cross-check reviews organization and person decisions for contradictions. If independent organization evidence changes a mapping, only affected people are reassessed once; the graph does not loop. DNS stays a result status (not proof of starting) and follows the same governance path as regular rows.
 4. Batches run sequentially within an event task. Serious unresolved findings are retained with their evidence and can trigger an alert; they are never silently converted into confirmed identities. Other unresolved findings do not block valid rows from being processed.
 5. `dry_run` creates a plan and report without writing business tables. After reviewing the plan, submit an `apply` task with a new `requestKey`. Apply uses separate read/write database connections and controlled transactions.
 
@@ -35,10 +35,11 @@ Set these variables before running the governance CLI:
 
 - `GOVERNANCE_DATABASE_URL`: runtime connection to the main site database with the `governance` schema.
 - `GOVERNANCE_READ_DATABASE_URL`: read-only connection; apply mode requires a separate connection.
-- `GOVERNANCE_PAYLOAD_DIR`: absolute path for durable raw batch payloads.
+- `GOVERNANCE_PAYLOAD_DIR`: optional fallback directory for legacy batches whose `GovernanceBatch.payloadGzip` is `NULL`. New submissions store gzipped raw batch payloads directly in PostgreSQL (`payloadGzip`) without file transfer.
 - `GOVERNANCE_WRITE_ENABLED`: set `true` in the server’s `.env.governance` for apply writes, or `false` to pause apply tasks while allowing dry runs. Deployments preserve and verify this setting.
 - `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `GOVERNANCE_RESEARCH_MODEL`: optional explicit research-model configuration. Rules still run without a model; serious questions requiring research remain unresolved.
 - `GOVERNANCE_RESEARCH_TIMEOUT_MS`: per-request research timeout (logical research requests are unbounded per batch, with up to 3 attempts per request).
+- `GOVERNANCE_RESEARCH_CONCURRENCY`: bounded concurrency for per-entity web research (organization verification, person deep research, membership conflict research); default `2`, max `5`.
 - `GOVERNANCE_MAIL_ENABLED`, `MAIL_CONFIG`: explicit mail-worker switch and SMTP/Resend configuration.
 
 See [`deploy/governance-v2.env.example`](deploy/governance-v2.env.example) for the environment template. Never commit credentials or copy production connection strings into a development environment.
@@ -52,9 +53,11 @@ node --import tsx src/governance-v2/cli.ts run TASK_UUID
 node --import tsx src/governance-v2/cli.ts status TASK_UUID
 node --import tsx src/governance-v2/cli.ts worker
 node --import tsx src/governance-v2/cli.ts retry TASK_UUID
+node --import tsx src/governance-v2/cli.ts resolve decisions.json           # dry-run rollback validation by default
+node --import tsx src/governance-v2/cli.ts resolve decisions.json --apply   # requires GOVERNANCE_WRITE_ENABLED=true
 ```
 
-`adapt` converts an existing `RaceImportPayload` into a validated manifest and does not write data. Start with `dry_run` and review its plan and report. Submit `apply` only after the plan, database access, and write switch have been reviewed. Inspect a failed task before explicitly retrying it. Later batches stop when an earlier batch fails.
+`adapt` converts an existing `RaceImportPayload` into a validated manifest and does not write data. Start with `dry_run` and review its plan and report. Submit `apply` only after the plan, database access, and write switch have been reviewed. Inspect a failed task before explicitly retrying it. Later batches stop when an earlier batch fails. `resolve` replays human-reviewed resolution decisions transactionally (`merge_person`, `merge_organization`, `bind_race_result_person`, `bind_race_result_organization`, `resolve_finding`), automatically deduplicating exact `Membership` rows, writing `AuditLog`, refreshing `GovernanceFinding`/batch/task summaries, and invalidating site caches.
 
 Mail operations:
 

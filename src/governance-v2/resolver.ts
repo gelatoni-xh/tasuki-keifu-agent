@@ -1,0 +1,692 @@
+import { randomUUID } from "node:crypto";
+import type { PoolClient } from "pg";
+import { z } from "zod";
+import { evidenceSchema, RULE_VERSION } from "./contracts.js";
+import type { GovernanceDB } from "./database.js";
+import {
+  isDnsRow,
+  markMillis,
+  normalizeName,
+  normalizePersonDisplayNameJa,
+  stableId,
+} from "./rules.js";
+import { mergeEntities } from "./writer.js";
+
+const findingRefSchema = z.object({
+  batchId: z.string().uuid(),
+  findingKey: z.string().min(1),
+});
+
+const personProfilePatchSchema = z
+  .object({
+    displayNameKana: z.string().min(1).optional(),
+    displayNameRoman: z.string().min(1).optional(),
+    displayNameZh: z.string().min(1).optional(),
+    displayNameEn: z.string().min(1).optional(),
+    birthDate: z.iso.date().optional(),
+    hometown: z.string().min(1).optional(),
+    registeredPrefecture: z.string().min(1).optional(),
+  })
+  .strict();
+
+const mergePersonDecisionSchema = z
+  .object({
+    kind: z.literal("merge_person"),
+    canonicalId: z.string().min(1),
+    duplicateId: z.string().min(1),
+    reason: z.string().min(1),
+    evidence: z.array(evidenceSchema).min(1),
+    profilePatch: personProfilePatchSchema.optional(),
+    findingIds: z.array(z.string().uuid()).default([]),
+    findingKeys: z.array(findingRefSchema).default([]),
+  })
+  .strict();
+
+const mergeOrganizationDecisionSchema = z
+  .object({
+    kind: z.literal("merge_organization"),
+    canonicalId: z.string().min(1),
+    duplicateId: z.string().min(1),
+    reason: z.string().min(1),
+    evidence: z.array(evidenceSchema).min(1),
+    findingIds: z.array(z.string().uuid()).default([]),
+    findingKeys: z.array(findingRefSchema).default([]),
+  })
+  .strict();
+
+const bindRaceResultPersonDecisionSchema = z
+  .object({
+    kind: z.literal("bind_race_result_person"),
+    personId: z.string().min(1),
+    raceResultId: z.string().min(1).optional(),
+    raceId: z.string().min(1).optional(),
+    sourceId: z.string().min(1).optional(),
+    organizationId: z.string().min(1).nullable().optional(),
+    organizationNameSnapshot: z.string().min(1).nullable().optional(),
+    row: z
+      .object({
+        key: z.string().min(1),
+        mark: z.string().optional(),
+        rank: z.number().int().positive().optional(),
+        teamRank: z.number().int().positive().optional(),
+        grade: z.number().int().min(1).max(6).optional(),
+        notes: z.string().optional(),
+        sourceKey: z.string().optional(),
+        sourceUrl: z.url().optional(),
+      })
+      .strict()
+      .optional(),
+    addNameVariant: z.string().min(1).optional(),
+    sourceMappingKey: z.string().min(1).optional(),
+    sourceMappingType: z
+      .enum(["person", "governance_person_observation"])
+      .default("person"),
+    reason: z.string().min(1),
+    evidence: z.array(evidenceSchema).default([]),
+    findingIds: z.array(z.string().uuid()).default([]),
+    findingKeys: z.array(findingRefSchema).default([]),
+  })
+  .strict()
+  .refine(
+    (d) => Boolean(d.raceResultId || (d.raceId && d.sourceId && d.row)),
+    "bind_race_result_person requires either raceResultId or (raceId, sourceId, row)",
+  );
+
+const bindRaceResultOrganizationDecisionSchema = z
+  .object({
+    kind: z.literal("bind_race_result_organization"),
+    raceResultIds: z.array(z.string().min(1)).min(1),
+    organizationId: z.string().min(1),
+    clearSnapshot: z.boolean().default(true),
+    addNameVariant: z.string().min(1).optional(),
+    sourceId: z.string().min(1).optional(),
+    sourceMappingKey: z.string().min(1).optional(),
+    reason: z.string().min(1),
+    evidence: z.array(evidenceSchema).default([]),
+    findingIds: z.array(z.string().uuid()).default([]),
+    findingKeys: z.array(findingRefSchema).default([]),
+  })
+  .strict();
+
+const resolveFindingDecisionSchema = z
+  .object({
+    kind: z.literal("resolve_finding"),
+    findingIds: z.array(z.string().uuid()).default([]),
+    findingKeys: z.array(findingRefSchema).default([]),
+    resolutionStatus: z.enum(["resolved", "ignored"]).default("resolved"),
+    reason: z.string().min(1),
+    evidence: z.array(evidenceSchema).default([]),
+  })
+  .strict()
+  .refine(
+    (d) => d.findingIds.length > 0 || d.findingKeys.length > 0,
+    "resolve_finding requires at least one findingId or findingKey",
+  );
+
+export const resolutionDecisionSchema = z.discriminatedUnion("kind", [
+  mergePersonDecisionSchema,
+  mergeOrganizationDecisionSchema,
+  bindRaceResultPersonDecisionSchema,
+  bindRaceResultOrganizationDecisionSchema,
+  resolveFindingDecisionSchema,
+]);
+
+export const resolutionFileSchema = z
+  .object({
+    version: z.literal("governance-resolution/1"),
+    actorId: z.string().min(1).default("governance-resolve-cli"),
+    reasonNote: z.string().optional(),
+    decisions: z.array(resolutionDecisionSchema).min(1),
+  })
+  .strict();
+
+export type ResolutionFile = z.infer<typeof resolutionFileSchema>;
+export type ResolutionDecision = z.infer<typeof resolutionDecisionSchema>;
+
+export type ResolutionExecutionSummary = {
+  mode: "dry_run" | "apply";
+  decisionsProcessed: number;
+  operations: Array<{
+    index: number;
+    kind: ResolutionDecision["kind"];
+    auditId: string;
+    details: Record<string, unknown>;
+  }>;
+  resolvedFindingCount: number;
+  refreshedBatchIds: string[];
+  refreshedTaskIds: string[];
+  cacheScopesInvalidated: string[];
+};
+
+const DRY_RUN_ROLLBACK = Symbol("DRY_RUN_ROLLBACK");
+
+async function markFindingsResolved(
+  c: PoolClient,
+  input: {
+    findingIds: string[];
+    findingKeys: Array<{ batchId: string; findingKey: string }>;
+    resolutionStatus: "resolved" | "ignored";
+    reason: string;
+    evidence: Array<Record<string, unknown>>;
+    actorId: string;
+  },
+): Promise<{ resolvedIds: string[]; batchIds: string[] }> {
+  const resolvedIds = new Set<string>();
+  const batchIds = new Set<string>();
+  const patch = {
+    manualResolution: {
+      status: input.resolutionStatus,
+      reason: input.reason,
+      actorId: input.actorId,
+      resolvedAt: new Date().toISOString(),
+      evidence: input.evidence,
+    },
+  };
+
+  if (input.findingIds.length) {
+    const res = await c.query(
+      `UPDATE governance."GovernanceFinding"
+       SET "resolutionStatus"=$2,
+           reason=CASE WHEN strpos(reason,$3)>0 THEN reason ELSE reason || '；人工复核确认：' || $3 END,
+           "detailsAndEvidence"=COALESCE("detailsAndEvidence",'{}'::jsonb)||$4::jsonb
+       WHERE id=ANY($1::uuid[]) AND "resolutionStatus"='unresolved'
+       RETURNING id,"batchId"`,
+      [input.findingIds, input.resolutionStatus, input.reason, JSON.stringify(patch)],
+    );
+    for (const row of res.rows) {
+      resolvedIds.add(row.id);
+      batchIds.add(row.batchId);
+    }
+  }
+
+  for (const ref of input.findingKeys) {
+    const res = await c.query(
+      `UPDATE governance."GovernanceFinding"
+       SET "resolutionStatus"=$3,
+           reason=CASE WHEN strpos(reason,$4)>0 THEN reason ELSE reason || '；人工复核确认：' || $4 END,
+           "detailsAndEvidence"=COALESCE("detailsAndEvidence",'{}'::jsonb)||$5::jsonb
+       WHERE "batchId"=$1::uuid AND "findingKey"=$2 AND "resolutionStatus"='unresolved'
+       RETURNING id,"batchId"`,
+      [ref.batchId, ref.findingKey, input.resolutionStatus, input.reason, JSON.stringify(patch)],
+    );
+    for (const row of res.rows) {
+      resolvedIds.add(row.id);
+      batchIds.add(row.batchId);
+    }
+  }
+
+  return { resolvedIds: [...resolvedIds], batchIds: [...batchIds] };
+}
+
+async function refreshGovernanceSummaries(
+  c: PoolClient,
+  batchIds: string[],
+): Promise<{ refreshedBatchIds: string[]; refreshedTaskIds: string[] }> {
+  if (!batchIds.length) {
+    return { refreshedBatchIds: [], refreshedTaskIds: [] };
+  }
+  const taskIds = new Set<string>();
+  for (const batchId of batchIds) {
+    const remaining = (
+      await c.query(
+        `SELECT COUNT(*)::int AS n FROM governance."GovernanceFinding"
+         WHERE "batchId"=$1::uuid AND "resolutionStatus"='unresolved'`,
+        [batchId],
+      )
+    ).rows[0]?.n ?? 0;
+    const updated = await c.query(
+      `UPDATE governance."GovernanceBatch"
+       SET status=CASE WHEN status IN ('completed','completed_with_unresolved')
+                       THEN (CASE WHEN $2=0 THEN 'completed' ELSE 'completed_with_unresolved' END)
+                       ELSE status END,
+           summary=CASE WHEN summary IS NOT NULL
+                        THEN jsonb_set(summary,'{unresolved}',to_jsonb($2::int),true)
+                        ELSE summary END,
+           "updatedAt"=clock_timestamp()
+       WHERE id=$1::uuid
+       RETURNING "eventTaskId"`,
+      [batchId, remaining],
+    );
+    if (updated.rows[0]?.eventTaskId) {
+      taskIds.add(updated.rows[0].eventTaskId);
+    }
+  }
+
+  for (const taskId of taskIds) {
+    const remainingRows = (
+      await c.query(
+        `SELECT f."findingCode" AS code, f.reason, f."subjectRef" AS "subjectRef"
+         FROM governance."GovernanceFinding" f
+         JOIN governance."GovernanceBatch" b ON b.id=f."batchId"
+         WHERE b."eventTaskId"=$1::uuid AND f."resolutionStatus"='unresolved'
+         ORDER BY f."subjectRef", f."findingCode"`,
+        [taskId],
+      )
+    ).rows;
+    const count = remainingRows.length;
+    await c.query(
+      `UPDATE governance."EventImportTask"
+       SET status=CASE WHEN status IN ('completed','completed_with_unresolved')
+                       THEN (CASE WHEN $2=0 THEN 'completed' ELSE 'completed_with_unresolved' END)
+                       ELSE status END,
+           summary=CASE WHEN summary IS NOT NULL THEN
+             jsonb_set(
+               jsonb_set(
+                 jsonb_set(summary,'{unresolved}',to_jsonb($2::int),true),
+                 '{unresolvedDetails}',$3::jsonb,true
+               ),
+               '{observability,unresolvedFindings}',to_jsonb($2::int),true
+             )
+             ELSE summary END,
+           "updatedAt"=clock_timestamp()
+       WHERE id=$1::uuid`,
+      [taskId, count, JSON.stringify(remainingRows)],
+    );
+  }
+
+  return { refreshedBatchIds: [...batchIds], refreshedTaskIds: [...taskIds] };
+}
+
+async function writeAudit(
+  c: PoolClient,
+  input: {
+    entityType: string;
+    entityId: string;
+    action: "create" | "update" | "delete" | "verify" | "merge" | "split";
+    reasonType: "entity_merge" | "source_correction" | "verification_update";
+    reasonNote: string;
+    actorId: string;
+    oldValue?: unknown;
+    newValue?: unknown;
+    sourceId?: string | null;
+    metadata?: Record<string, unknown>;
+  },
+) {
+  const id = randomUUID();
+  await c.query(
+    `INSERT INTO public."AuditLog"
+     (id,"entityType","entityId",action,"oldValue","newValue","reasonType","reasonNote","sourceId","actorType","actorId",metadata)
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'admin',$10,$11)`,
+    [
+      id,
+      input.entityType,
+      input.entityId,
+      input.action,
+      input.oldValue !== undefined ? JSON.stringify(input.oldValue) : null,
+      input.newValue !== undefined ? JSON.stringify(input.newValue) : null,
+      input.reasonType,
+      input.reasonNote,
+      input.sourceId ?? null,
+      input.actorId,
+      {
+        source: "governance-resolve-cli",
+        ruleVersion: RULE_VERSION,
+        ...(input.metadata ?? {}),
+      },
+    ],
+  );
+  return id;
+}
+
+export async function executeResolutionFile(
+  db: GovernanceDB,
+  raw: unknown,
+  options: { apply: boolean; writeEnabled: boolean },
+): Promise<ResolutionExecutionSummary> {
+  const file = resolutionFileSchema.parse(raw);
+  if (options.apply && !options.writeEnabled) {
+    throw new Error("GOVERNANCE_WRITE_ENABLED=true is required for resolve --apply");
+  }
+
+  let result: ResolutionExecutionSummary | undefined;
+  try {
+    await db.transaction(async (c) => {
+      const operations: ResolutionExecutionSummary["operations"] = [];
+      const touchedBatchIds = new Set<string>();
+      let resolvedFindingCount = 0;
+      let businessMutated = false;
+
+      for (const [index, decision] of file.decisions.entries()) {
+        let auditId: string;
+        let details: Record<string, unknown> = {};
+
+        switch (decision.kind) {
+          case "merge_person": {
+            const merged = await mergeEntities(c, {
+              kind: "merge_person",
+              canonicalId: decision.canonicalId,
+              duplicateId: decision.duplicateId,
+              evidence: decision.evidence,
+            });
+            if (decision.profilePatch) {
+              const entries = Object.entries(decision.profilePatch).filter(
+                ([, v]) => v !== undefined,
+              );
+              for (const [field, value] of entries) {
+                await c.query(
+                  `UPDATE public."Person" SET "${field}"=$2,"updatedAt"=clock_timestamp() WHERE id=$1`,
+                  [decision.canonicalId, value],
+                );
+              }
+            }
+            businessMutated = true;
+            details = {
+              canonicalId: decision.canonicalId,
+              duplicateId: decision.duplicateId,
+              movedCounts: merged.movedCounts,
+              deduplicatedMemberships: merged.deduplicatedMemberships,
+            };
+            auditId = await writeAudit(c, {
+              entityType: "Person",
+              entityId: decision.canonicalId,
+              action: "merge",
+              reasonType: "entity_merge",
+              reasonNote: decision.reason,
+              actorId: file.actorId,
+              oldValue: { duplicate: merged.duplicate },
+              newValue: details,
+              metadata: { evidence: decision.evidence, reasonNote: file.reasonNote },
+            });
+            break;
+          }
+          case "merge_organization": {
+            const merged = await mergeEntities(c, {
+              kind: "merge_organization",
+              canonicalId: decision.canonicalId,
+              duplicateId: decision.duplicateId,
+              evidence: decision.evidence,
+            });
+            businessMutated = true;
+            details = {
+              canonicalId: decision.canonicalId,
+              duplicateId: decision.duplicateId,
+              movedCounts: merged.movedCounts,
+              deduplicatedMemberships: merged.deduplicatedMemberships,
+            };
+            auditId = await writeAudit(c, {
+              entityType: "Organization",
+              entityId: decision.canonicalId,
+              action: "merge",
+              reasonType: "entity_merge",
+              reasonNote: decision.reason,
+              actorId: file.actorId,
+              oldValue: { duplicate: merged.duplicate },
+              newValue: details,
+              metadata: { evidence: decision.evidence, reasonNote: file.reasonNote },
+            });
+            break;
+          }
+          case "bind_race_result_person": {
+            const person = (
+              await c.query('SELECT id,"displayNameJa" FROM public."Person" WHERE id=$1 FOR UPDATE', [
+                decision.personId,
+              ])
+            ).rows[0];
+            if (!person) {
+              throw new Error(`Person not found: ${decision.personId}`);
+            }
+            let raceResultId = decision.raceResultId;
+            let before: unknown = null;
+            if (raceResultId) {
+              before = (
+                await c.query('SELECT * FROM public."RaceResult" WHERE id=$1 FOR UPDATE', [
+                  raceResultId,
+                ])
+              ).rows[0];
+              if (!before) {
+                throw new Error(`RaceResult not found: ${raceResultId}`);
+              }
+              await c.query(
+                `UPDATE public."RaceResult"
+                 SET "personId"=$2,
+                     "organizationId"=COALESCE($3,"organizationId"),
+                     "organizationNameSnapshot"=CASE WHEN $3 IS NOT NULL THEN NULL ELSE COALESCE($4,"organizationNameSnapshot") END,
+                     "updatedAt"=clock_timestamp()
+                 WHERE id=$1`,
+                [
+                  raceResultId,
+                  decision.personId,
+                  decision.organizationId ?? null,
+                  decision.organizationNameSnapshot ?? null,
+                ],
+              );
+            } else {
+              const row = decision.row!;
+              raceResultId = stableId("result", decision.sourceId!, decision.raceId!, row.key);
+              const isStarter =
+                !isDnsRow(row) &&
+                ((!!row.mark && markMillis(row.mark) !== null) ||
+                  /\b(?:DNF|DQ)\b/u.test(row.notes ?? ""));
+              await c.query(
+                `INSERT INTO public."RaceResult"
+                 (id,"personId","raceId","organizationId","organizationNameSnapshot",mark,"markMillis",rank,"teamRank","gradeAtRace",notes,"sourceId","isEntry","isStarter","updatedAt")
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,true,$13,clock_timestamp())
+                 ON CONFLICT(id) DO UPDATE SET
+                   "personId"=EXCLUDED."personId",
+                   "organizationId"=EXCLUDED."organizationId",
+                   "organizationNameSnapshot"=EXCLUDED."organizationNameSnapshot",
+                   mark=EXCLUDED.mark,
+                   "markMillis"=EXCLUDED."markMillis",
+                   rank=EXCLUDED.rank,
+                   "teamRank"=EXCLUDED."teamRank",
+                   "gradeAtRace"=EXCLUDED."gradeAtRace",
+                   notes=EXCLUDED.notes,
+                   "isStarter"=EXCLUDED."isStarter",
+                   "updatedAt"=clock_timestamp()`,
+                [
+                  raceResultId,
+                  decision.personId,
+                  decision.raceId!,
+                  decision.organizationId ?? null,
+                  decision.organizationId ? null : (decision.organizationNameSnapshot ?? null),
+                  row.mark ?? null,
+                  row.mark ? markMillis(row.mark) : null,
+                  row.rank ?? null,
+                  row.teamRank ?? null,
+                  row.grade ?? null,
+                  row.notes ?? null,
+                  decision.sourceId!,
+                  isStarter,
+                ],
+              );
+            }
+            if (decision.addNameVariant) {
+              const aliasValue = normalizePersonDisplayNameJa(decision.addNameVariant);
+              await c.query(
+                `INSERT INTO public."NameVariant" (id,value,type,"personId","sourceId","updatedAt")
+                 VALUES($1,$2,'media',$3,$4,clock_timestamp()) ON CONFLICT(id) DO NOTHING`,
+                [
+                  stableId("alias", "person", decision.personId, normalizeName(aliasValue)),
+                  aliasValue,
+                  decision.personId,
+                  decision.sourceId ?? null,
+                ],
+              );
+            }
+            if (decision.sourceMappingKey && decision.sourceId) {
+              await c.query(
+                `INSERT INTO public."SourceReference" (id,"sourceId","sourceEntityType","sourceEntityKey","personId","sourceUrl","updatedAt")
+                 VALUES($1,$2,$3,$4,$5,$6,clock_timestamp())
+                 ON CONFLICT("sourceId","sourceEntityType","sourceEntityKey") DO UPDATE
+                 SET "personId"=EXCLUDED."personId","sourceUrl"=COALESCE(EXCLUDED."sourceUrl",public."SourceReference"."sourceUrl"),"updatedAt"=clock_timestamp()`,
+                [
+                  stableId(decision.sourceId, decision.sourceMappingType, decision.sourceMappingKey),
+                  decision.sourceId,
+                  decision.sourceMappingType,
+                  decision.sourceMappingKey,
+                  decision.personId,
+                  decision.row?.sourceUrl ?? null,
+                ],
+              );
+            }
+            await c.query('DELETE FROM public."PlayerRelationCache" WHERE "personId"=$1', [
+              decision.personId,
+            ]);
+            await c.query('UPDATE public."Person" SET "updatedAt"=clock_timestamp() WHERE id=$1', [
+              decision.personId,
+            ]);
+            businessMutated = true;
+            details = {
+              raceResultId,
+              personId: decision.personId,
+              organizationId: decision.organizationId ?? null,
+            };
+            auditId = await writeAudit(c, {
+              entityType: "RaceResult",
+              entityId: raceResultId,
+              action: before ? "update" : "create",
+              reasonType: "source_correction",
+              reasonNote: decision.reason,
+              actorId: file.actorId,
+              oldValue: before,
+              newValue: details,
+              sourceId: decision.sourceId ?? null,
+              metadata: { evidence: decision.evidence, reasonNote: file.reasonNote },
+            });
+            break;
+          }
+          case "bind_race_result_organization": {
+            const org = (
+              await c.query('SELECT id,"nameJa" FROM public."Organization" WHERE id=$1 FOR UPDATE', [
+                decision.organizationId,
+              ])
+            ).rows[0];
+            if (!org) {
+              throw new Error(`Organization not found: ${decision.organizationId}`);
+            }
+            const updated = await c.query(
+              `UPDATE public."RaceResult"
+               SET "organizationId"=$2,
+                   "organizationNameSnapshot"=CASE WHEN $3 THEN NULL ELSE "organizationNameSnapshot" END,
+                   "updatedAt"=clock_timestamp()
+               WHERE id=ANY($1::text[])
+               RETURNING id`,
+              [decision.raceResultIds, decision.organizationId, decision.clearSnapshot],
+            );
+            if (updated.rowCount !== new Set(decision.raceResultIds).size) {
+              throw new Error(
+                `Some RaceResult IDs were not found (expected ${new Set(decision.raceResultIds).size}, updated ${updated.rowCount ?? 0})`,
+              );
+            }
+            if (decision.addNameVariant) {
+              await c.query(
+                `INSERT INTO public."NameVariant" (id,value,type,"organizationId","sourceId","updatedAt")
+                 VALUES($1,$2,'media',$3,$4,clock_timestamp()) ON CONFLICT(id) DO NOTHING`,
+                [
+                  stableId("alias", "organization", decision.organizationId, normalizeName(decision.addNameVariant)),
+                  decision.addNameVariant,
+                  decision.organizationId,
+                  decision.sourceId ?? null,
+                ],
+              );
+            }
+            if (decision.sourceMappingKey && decision.sourceId) {
+              await c.query(
+                `INSERT INTO public."SourceReference" (id,"sourceId","sourceEntityType","sourceEntityKey","organizationId","updatedAt")
+                 VALUES($1,$2,'organization',$3,$4,clock_timestamp())
+                 ON CONFLICT("sourceId","sourceEntityType","sourceEntityKey") DO UPDATE
+                 SET "organizationId"=EXCLUDED."organizationId","updatedAt"=clock_timestamp()`,
+                [
+                  stableId(decision.sourceId, "organization", decision.sourceMappingKey),
+                  decision.sourceId,
+                  decision.sourceMappingKey,
+                  decision.organizationId,
+                ],
+              );
+            }
+            businessMutated = true;
+            details = {
+              organizationId: decision.organizationId,
+              updatedRaceResultCount: updated.rowCount ?? 0,
+            };
+            auditId = await writeAudit(c, {
+              entityType: "Organization",
+              entityId: decision.organizationId,
+              action: "update",
+              reasonType: "source_correction",
+              reasonNote: decision.reason,
+              actorId: file.actorId,
+              newValue: details,
+              sourceId: decision.sourceId ?? null,
+              metadata: {
+                raceResultIds: decision.raceResultIds,
+                evidence: decision.evidence,
+                reasonNote: file.reasonNote,
+              },
+            });
+            break;
+          }
+          case "resolve_finding": {
+            details = {
+              resolutionStatus: decision.resolutionStatus,
+              findingIds: decision.findingIds,
+              findingKeys: decision.findingKeys,
+            };
+            auditId = await writeAudit(c, {
+              entityType: "GovernanceFinding",
+              entityId:
+                decision.findingIds[0] ??
+                `${decision.findingKeys[0].batchId}:${decision.findingKeys[0].findingKey}`,
+              action: "verify",
+              reasonType: "verification_update",
+              reasonNote: decision.reason,
+              actorId: file.actorId,
+              newValue: details,
+              metadata: { evidence: decision.evidence, reasonNote: file.reasonNote },
+            });
+            break;
+          }
+        }
+
+        const marked = await markFindingsResolved(c, {
+          findingIds: decision.findingIds,
+          findingKeys: decision.findingKeys,
+          resolutionStatus:
+            decision.kind === "resolve_finding" ? decision.resolutionStatus : "resolved",
+          reason: decision.reason,
+          evidence: decision.evidence,
+          actorId: file.actorId,
+        });
+        resolvedFindingCount += marked.resolvedIds.length;
+        for (const bid of marked.batchIds) touchedBatchIds.add(bid);
+
+        operations.push({
+          index,
+          kind: decision.kind,
+          auditId,
+          details: { ...details, resolvedFindingIds: marked.resolvedIds },
+        });
+      }
+
+      const refreshed = await refreshGovernanceSummaries(c, [...touchedBatchIds]);
+      const cacheScopesInvalidated: string[] = [];
+      if (businessMutated) {
+        for (const scope of ["player-detail", "competition-detail"]) {
+          await c.query(
+            'INSERT INTO public."CacheInvalidation" (id,scope,version,"updatedAt") VALUES($1,$2,clock_timestamp(),clock_timestamp()) ON CONFLICT(scope) DO UPDATE SET version=clock_timestamp(),"updatedAt"=clock_timestamp()',
+            [stableId("cache", scope), scope],
+          );
+          cacheScopesInvalidated.push(scope);
+        }
+      }
+
+      result = {
+        mode: options.apply ? "apply" : "dry_run",
+        decisionsProcessed: file.decisions.length,
+        operations,
+        resolvedFindingCount,
+        refreshedBatchIds: refreshed.refreshedBatchIds,
+        refreshedTaskIds: refreshed.refreshedTaskIds,
+        cacheScopesInvalidated,
+      };
+
+      if (!options.apply) {
+        throw DRY_RUN_ROLLBACK;
+      }
+    });
+  } catch (error) {
+    if (error !== DRY_RUN_ROLLBACK) throw error;
+  }
+
+  return result!;
+}

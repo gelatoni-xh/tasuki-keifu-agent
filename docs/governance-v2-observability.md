@@ -19,7 +19,7 @@
 | --- | --- | --- |
 | Agent 的 `governance` 数据库 | `EventImportTask`、`GovernanceBatch`、`BatchAttempt`、`AgentExecution`、`GovernanceFinding`、`GovernanceChange`、`NotificationDelivery` | 任务状态、计划、结果和审计的持久来源。`BatchAttempt.metrics` 记录当前节点与失败尝试的模型 journal；`AgentExecution.metrics` 记录阶段和调用指标。 |
 | Agent 的 `governance_checkpoint` | LangGraph checkpoint/thread | 恢复执行所需的状态快照，包含业务上下文；不是公开观测 API，也不是永久版本档案。 |
-| 个人站 `tasuki-keifu` 的 `/observability` | 通过只读连接查询治理表，并展示任务、批次、Agent 指标、问题、变更与通知 | 面向人查看业务结果；当前不查询 LangSmith，也没有 LangSmith trace 链接。页面读取最近 20 个任务、每任务最多 300 个批次及若干明细上限。 |
+| 主站 `tasuki-keifu` 的 `/[locale]/observability` | 通过只读连接查询治理表，并展示任务、批次、Agent 指标、问题、变更、通知与三语交互图例 | 面向人查看业务结果；当前不查询 LangSmith，也没有 LangSmith trace 链接。页面读取最近 20 个任务、每任务最多 300 个批次及若干明细上限。 |
 | LangSmith 云端 | batch attempt、原生 LangGraph 执行轨迹、节点与物理模型请求 run | 用于检查执行时间线、输入输出、状态流转和请求层指标；开启后会保存治理输入、上下文、计划与研究结果。 |
 | 通知邮件 | 任务汇总、失败告警和部分观测汇总 | 主动告知异常；不替代可检索的任务记录和逐步 trace。 |
 
@@ -33,7 +33,7 @@
 
 LangSmith 客户端使用 1 秒超时，传输层在失败时立即停止 SDK 的重复尝试。手工发送异常只记一条本地警告，不抛入治理路径；结束时最多等待 1.5 秒冲刷，因此异常退出或持续网络故障仍可能丢失 trace。CLI 关闭环境变量触发的默认 Graph tracer，避免另起一个使用默认长超时的客户端；未开启 v2 tracing 时也不会自动上报。原生 tracer 在服务不可用时仍会输出 SDK 警告，后续可再收敛日志。
 
-配置：项目名默认 `tasuki-keifu-agent-v2`，可由 `GOVERNANCE_LANGSMITH_PROJECT` 覆盖；可设置 `LANGSMITH_WORKSPACE_ID`、`LANGSMITH_ENDPOINT`。密钥优先读 `LANGSMITH_API_KEY`，否则读本机 `~/.codex/secrets/langsmith_api_key`。密钥不得进入仓库、文档或站点。这个 v2 开关独立于 v1 的 `LANGSMITH_TRACING`。
+配置：项目名默认 `tasuki-keifu-agent-v2`，可由 `GOVERNANCE_LANGSMITH_PROJECT` 覆盖；可设置 `LANGSMITH_WORKSPACE_ID`、`LANGSMITH_ENDPOINT`。密钥优先读 `LANGSMITH_API_KEY`，否则读本机 `~/.codex/secrets/langsmith_api_key`。密钥不得进入仓库、文档或站点。旧版 v1 代码已于 2026-12 清理移除，当前仅保留 v2 追踪开关。
 
 **验证记录（2026-11-18）**：PR #43 合并为 `f1ff4ee`，GitHub Actions `44276382639` 成功部署到 Ubuntu-3。worker 健康且 0 次重启；容器内 v2 tracing 开关、项目、workspace 与密钥配置均已生效。部署前后任务状态计数一致：completed 12、completed_with_unresolved 24、failed 8，没有 queued/running。生产镜像执行了不连接业务数据库的合成 Graph，LangSmith 云端 `tasuki-keifu-agent-v2` 项目可查到原生节点输入输出与 attempt 的完整输入、计划，根 run ID 为 `8698816b-2a1d-41d4-9e6a-6123f9044199`。没有启动或重试真实治理任务；真实任务端到端轨迹仍待下一次业务运行核验。部署前类型检查和 62 项治理单测通过；不可访问端点测试中 Graph 仍返回预期结果，进程约 1.5 秒内结束。历史运行不会自动补录 LangSmith。
 

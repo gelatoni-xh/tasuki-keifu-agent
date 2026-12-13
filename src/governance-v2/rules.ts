@@ -51,6 +51,225 @@ export const normalizeOrganizationName = (s: string) =>
 export function isMembershipOrganizationType(type: string | undefined) {
   return ["junior_high_school", "high_school", "university", "corporate_team"].includes(type ?? "");
 }
+
+// Formal organization types allowed for reuse when an input organization is
+// tagged as unknown (matches main site publicOrganizationTypes).
+export function isFormalOrganizationType(type: string | undefined) {
+  return [
+    "junior_high_school",
+    "high_school",
+    "university",
+    "prefecture_representative",
+    "student_union_select",
+    "corporate_team",
+  ].includes(type ?? "");
+}
+
+const KATAKANA_DIGRAPHS: Record<string, string> = {
+  キャ: "kya", キュ: "kyu", キョ: "kyo",
+  シャ: "sha", シュ: "shu", シェ: "she", ショ: "sho",
+  チャ: "cha", チュ: "chu", チェ: "che", チョ: "cho",
+  ニャ: "nya", ニュ: "nyu", ニョ: "nyo",
+  ヒャ: "hya", ヒュ: "hyu", ヒョ: "hyo",
+  ミャ: "mya", ミュ: "myu", ミョ: "myo",
+  リャ: "rya", リュ: "ryu", リョ: "ryo",
+  ギャ: "gya", ギュ: "gyu", ギョ: "gyo",
+  ジャ: "ja", ジュ: "ju", ジェ: "je", ジョ: "jo",
+  ビャ: "bya", ビュ: "byu", ビョ: "byo",
+  ピャ: "pya", ピュ: "pyu", ピョ: "pyo",
+  ファ: "fa", フィ: "fi", フェ: "fe", フォ: "fo", フュ: "fyu",
+  ティ: "ti", トゥ: "tu", ディ: "di", ドゥ: "du", デュ: "dyu",
+  ウィ: "wi", ウェ: "we", ウォ: "wo",
+  ヴァ: "ba", ヴィ: "bi", ヴ: "bu", ヴェ: "be", ヴォ: "bo",
+  ツァ: "tsa", ツィ: "tsi", ツェ: "tse", ツォ: "tso",
+  イェ: "ie", クァ: "kwa", グァ: "gwa",
+};
+
+const KATAKANA_MONOGRAPHS: Record<string, string> = {
+  ア: "a", イ: "i", ウ: "u", エ: "e", オ: "o",
+  カ: "ka", キ: "ki", ク: "ku", ケ: "ke", コ: "ko",
+  サ: "sa", シ: "shi", ス: "su", セ: "se", ソ: "so",
+  タ: "ta", チ: "chi", ツ: "tsu", テ: "te", ト: "to",
+  ナ: "na", ニ: "ni", ヌ: "nu", ネ: "ne", ノ: "no",
+  ハ: "ha", ヒ: "hi", フ: "fu", ヘ: "he", ホ: "ho",
+  マ: "ma", ミ: "mi", ム: "mu", メ: "me", モ: "mo",
+  ヤ: "ya", ユ: "yu", ヨ: "yo",
+  ラ: "ra", リ: "ri", ル: "ru", レ: "re", ロ: "ro",
+  ワ: "wa", ヲ: "o", ン: "n",
+  ガ: "ga", ギ: "gi", グ: "gu", ゲ: "ge", ゴ: "go",
+  ザ: "za", ジ: "ji", ズ: "zu", ゼ: "ze", ゾ: "zo",
+  ダ: "da", ヂ: "ji", ヅ: "zu", デ: "de", ド: "do",
+  バ: "ba", ビ: "bi", ブ: "bu", ベ: "be", ボ: "bo",
+  パ: "pa", ピ: "pi", プ: "pu", ペ: "pe", ポ: "po",
+  ァ: "a", ィ: "i", ゥ: "u", ェ: "e", ォ: "o",
+  ャ: "ya", ュ: "yu", ョ: "yo", ヴ: "bu",
+};
+
+export function hasForeignNameScript(value: string): boolean {
+  const nfkc = value.normalize("NFKC");
+  return /[A-Za-z]/u.test(nfkc) || /[\p{Script=Katakana}]/u.test(nfkc);
+}
+
+export function katakanaToLatin(raw: string): string {
+  const s = raw.normalize("NFKC");
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "ー") continue;
+    if (ch === "ッ") continue;
+    const pair = s.slice(i, i + 2);
+    if (KATAKANA_DIGRAPHS[pair]) {
+      out += KATAKANA_DIGRAPHS[pair];
+      i++;
+      continue;
+    }
+    if (KATAKANA_MONOGRAPHS[ch]) {
+      out += KATAKANA_MONOGRAPHS[ch];
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function normalizeForeignToken(raw: string): string {
+  const converted = /[\p{Script=Katakana}]/u.test(raw) ? katakanaToLatin(raw) : raw;
+  return converted
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^a-z]/g, "")
+    .replace(/ph/g, "f")
+    .replace(/ck/g, "k")
+    .replace(/qu/g, "kw")
+    .replace(/ye/g, "ie")
+    .replace(/c(?=[aou]|$)/g, "k")
+    .replace(/v/g, "b")
+    .replace(/l/g, "r")
+    .replace(/([a-z])\1+/g, "$1");
+}
+
+export function foreignNameTokens(value: string): string[] {
+  const nfkc = value.normalize("NFKC");
+  if (!hasForeignNameScript(nfkc) || /[\p{Script=Han}]/u.test(nfkc)) return [];
+  return nfkc
+    .split(/[\s・･,./_-]+/u)
+    .map(normalizeForeignToken)
+    .filter((t) => t.length >= 3);
+}
+
+export function editDistanceAtMostOne(a: string, b: string): boolean {
+  if (a === b) return true;
+  const la = a.length, lb = b.length;
+  if (Math.abs(la - lb) > 1) return false;
+  let i = 0, j = 0, edits = 0;
+  while (i < la && j < lb) {
+    if (a[i] === b[j]) {
+      i++;
+      j++;
+      continue;
+    }
+    if (++edits > 1) return false;
+    if (la > lb) i++;
+    else if (lb > la) j++;
+    else {
+      i++;
+      j++;
+    }
+  }
+  if (i < la || j < lb) edits++;
+  return edits <= 1;
+}
+
+function editDistanceAtMost(a: string, b: string, maxDist: number): boolean {
+  if (Math.abs(a.length - b.length) > maxDist) return false;
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const curr = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      const v = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      curr.push(v);
+      if (v < rowMin) rowMin = v;
+    }
+    if (rowMin > maxDist) return false;
+    prev = curr;
+  }
+  return prev[b.length] <= maxDist;
+}
+
+function foreignTokenCompatible(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (Math.min(a.length, b.length) >= 4 && (a.startsWith(b) || b.startsWith(a))) return true;
+  if (Math.min(a.length, b.length) >= 5 && editDistanceAtMost(a, b, 2)) return true;
+  return false;
+}
+
+// 仅用于候选召回：匹配外文名片假名↔拉丁文与倒序姓名（如 Alexander MUTISO ↔ アレクサンダー・ムティソ、ガユ・サミュエル ↔ サミュエル・ガユ）。
+export function isForeignNameMatch(a: string, b: string): boolean {
+  const ta = foreignNameTokens(a);
+  const tb = foreignNameTokens(b);
+  if (!ta.length || !tb.length) return false;
+  const shorter = ta.length <= tb.length ? ta : tb;
+  const longer = ta.length <= tb.length ? tb : ta;
+  if (shorter.length >= 2) {
+    const matched = shorter.filter((t) => longer.some((u) => foreignTokenCompatible(t, u)));
+    if (matched.length === shorter.length) return true;
+    // Allow matching on a distinctive exact surname (>=5 chars) plus a shared prefix on another token.
+    const hasExactLong = shorter.some((t) => t.length >= 5 && longer.includes(t));
+    const hasPrefixOther = shorter.some(
+      (t) => t.length >= 3 && !longer.includes(t) && longer.some((u) => u.slice(0, 3) === t.slice(0, 3)),
+    );
+    if (hasExactLong && hasPrefixOther) return true;
+    return false;
+  }
+  return shorter[0].length >= 5 && longer.includes(shorter[0]);
+}
+
+const PURE_KANJI_NAME = /^[\p{Script=Han}々ヶ]+$/u;
+
+// 仅用于候选召回：容忍纯汉字姓名单字替换或漏字（如 吉田悠騎 ↔ 吉田悠基、佐藤大 ↔ 佐藤大樹），
+// 要求较长侧 >= 4 字且较短侧 >= 3 字，避免常见 3 字同姓不同名（如 佐藤翔 ↔ 佐藤健）误召回。
+export function isLightweightTypoRecallMatch(a: string, b: string): boolean {
+  const na = normalizeSearchName(a);
+  const nb = normalizeSearchName(b);
+  if (!na || !nb || na === nb) return false;
+  if (!PURE_KANJI_NAME.test(na) || !PURE_KANJI_NAME.test(nb)) return false;
+  const ca = [...na], cb = [...nb];
+  const minLen = Math.min(ca.length, cb.length);
+  const maxLen = Math.max(ca.length, cb.length);
+  if (minLen < 3 || maxLen < 4) return false;
+  if (minLen === 3 && ca[0] !== cb[0]) return false;
+  return editDistanceAtMostOne(na, nb);
+}
+
+export function isStrictPersonNameMatch(
+  row: { name: string; kana?: string; roman?: string },
+  person: { displayNameJa: string; displayNameKana?: string | null; aliases?: string[] },
+): boolean {
+  const personNames = [person.displayNameJa, person.displayNameKana, ...(person.aliases ?? [])]
+    .filter((n): n is string => !!n);
+  const rowNames = [row.name, row.kana, row.roman].filter((v): v is string => !!v);
+  return personNames.some((n) => rowNames.some((v) => normalizeName(n) === normalizeName(v)));
+}
+
+export function isPersonRecallMatch(
+  row: { name: string; kana?: string; roman?: string },
+  person: { displayNameJa: string; displayNameKana?: string | null; aliases?: string[] },
+): boolean {
+  const personNames = [person.displayNameJa, person.displayNameKana, ...(person.aliases ?? [])]
+    .filter((n): n is string => !!n);
+  const rowNames = [row.name, row.kana, row.roman].filter((v): v is string => !!v);
+  for (const n of personNames) {
+    const sn = normalizeSearchName(n);
+    for (const v of rowNames) {
+      if (sn === normalizeSearchName(v)) return true;
+      if (isForeignNameMatch(v, n)) return true;
+      if (isLightweightTypoRecallMatch(v, n)) return true;
+    }
+  }
+  return false;
+}
 export function markMillis(raw: string): number | null {
   const s = raw.normalize("NFKC").trim();
   if (!/^\d+(?::[0-5]\d){0,2}(?:\.\d{1,3})?$/.test(s)) return null;

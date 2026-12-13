@@ -4,10 +4,10 @@
 
 ## 环境与上线顺序
 
-1. 在主站审核并执行 `202611110001_event_governance` 迁移。主站 Prisma Client 重新生成。
+1. 在主站审核并执行 `202611110001_event_governance` 及后续 governance 迁移（含 `202612140001_add_governance_batch_payload_gzip` 新增的 `GovernanceBatch.payloadGzip BYTEA` 字段）。主站 Prisma Client 重新生成。
 2. 管理员创建 schema 并设置 owner：`CREATE SCHEMA governance_checkpoint AUTHORIZATION governance_runtime;`。用 runtime 连接运行 `setup-checkpoints`，然后执行主站 grant 脚本；运行容器不保留 DDL 权限，不能授予 superuser。
-3. 配置 Agent 运行目录 `/opt/apps/tasuki-keifu-agent/.env.governance`，参考 `deploy/governance-v2.env.example`。两个 DB URL 均须指向主站数据库、分别使用 runtime 与 business_reader 角色，不能连旧 Agent 专用数据库。apply 要求分离连接。
-4. worker 使用与主站共享的外部 Docker network 和命名 payload volume，内存限额 256 MiB、Node heap 上限 160 MiB。使用 Agent deploy workflow 更新 image/compose；先执行 `setup-checkpoints`，再启 worker。workflow 等待容器 healthcheck 通过，失败时恢复上一版 compose/image。正常部署移除旧 Agent API container，旧 Agent 数据库仍保留。
+3. 配置 Agent 运行目录 `/opt/apps/tasuki-keifu-agent/.env.governance`，参考 `deploy/governance-v2.env.example`。两个 DB URL 均须指向主站数据库、分别使用 runtime 与 business_reader 角色，不能连旧 Agent 专用数据库。apply 要求分离连接。新批次提交时默认将原始 gzip 载荷直接写入 `governance."GovernanceBatch"."payloadGzip"`，`GOVERNANCE_PAYLOAD_DIR` 仅作为读取历史空值批次的可选磁盘回退，无需跨机 `docker cp` `.json.gz`。
+4. worker 使用与主站共享的外部 Docker network，内存限额 256 MiB、Node heap 上限 160 MiB。使用 Agent deploy workflow 更新 image/compose；先执行 `setup-checkpoints`，再启 worker。workflow 等待容器 healthcheck 通过，失败时恢复上一版 compose/image。正常部署移除旧 Agent API container，旧 Agent 数据库仍保留。
 5. 规则执行不依赖 LLM。模型显式设置 GOVERNANCE_RESEARCH_MODEL 和 OPENAI_API_KEY；provider 需支持 Responses、structured outputs 和 web_search。未配置时规则仍可运行，严重研究事项成为 unresolved。初始远端部署 `GOVERNANCE_WRITE_ENABLED=false`、`GOVERNANCE_MAIL_ENABLED=false`，不消费待写任务、不发邮件；试点前经 dry_run 验证后再启用。
 
 配置示例不含真实凭据，环境文件不得提交。命令示例用 `node --import tsx src/governance-v2/cli.ts`，也可用 `npm run governance:event --`。
@@ -112,11 +112,13 @@ node --import tsx src/governance-v2/cli.ts run TASK_UUID
 node --import tsx src/governance-v2/cli.ts deliver
 node --import tsx src/governance-v2/cli.ts mail-worker
 node --import tsx src/governance-v2/cli.ts cleanup-checkpoints
+node --import tsx src/governance-v2/cli.ts resolve decisions.json           # 默认 dry-run 事务回滚校验
+node --import tsx src/governance-v2/cli.ts resolve decisions.json --apply   # 需 GOVERNANCE_WRITE_ENABLED=true
 ```
 
 worker 通过数据库租约领取任务，赛事内严格串行。有限技术重试耗尽后任务失败、后续区组不执行；排查并 retry 后从未完成处恢复。已完成区组不再写入，提交后崩溃只补收尾。leaseToken fencing 阻止过时 worker 提交。输入文件损坏须修复持久存储里的原对象，不能绕过 hash 校验。
 
-研究不设置每批逻辑请求预算；所有被路由到 LLM 的 unresolved 都必须至少获得一次对应阶段的判断。六类 LLM 请求最多首次加两次重试，退避 250ms/500ms；重试按单次请求保留有限上限，不因正常 unresolved 反复调用。暂时网络故障、超时、408/409/429/5xx、不完整响应和 JSON/schema/引用错误可重试；正常 unresolved、拒答、配置、输入过大、400/401/403 不重试。批量响应按输入候选与证据约束并逐项检查作用域，重试附安全错误反馈。researchCalls 记录 attemptNo/maxAttempts/retryReason/retryExhausted；报告与邮件区分 LLM 重试和批次重试，累计全部尝试的调用与 tokens。超时由 GOVERNANCE_RESEARCH_TIMEOUT_MS 配置。普通缺所属、模糊 PB 不联网。当前归一化策略版本为 `whole-group-cross-check/10`。
+研究不设置每批逻辑请求预算；所有被路由到 LLM 的 unresolved 都必须至少获得一次对应阶段的判断。六类 LLM 请求最多首次加两次重试，退避 250ms/500ms；重试按单次请求保留有限上限，不因正常 unresolved 反复调用。暂时网络故障、超时、408/409/429/5xx、不完整响应和 JSON/schema/引用错误可重试；正常 unresolved、拒答、配置、输入过大、400/401/403 不重试。批量响应按输入候选与证据约束并逐项检查作用域，重试附安全错误反馈。researchCalls 记录 attemptNo/maxAttempts/retryReason/retryExhausted；报告与邮件区分 LLM 重试和批次重试，累计全部尝试的调用与 tokens。超时由 `GOVERNANCE_RESEARCH_TIMEOUT_MS` 配置；单实体联网研究默认并发 `2`（可由 `GOVERNANCE_RESEARCH_CONCURRENCY` 调整，上限 `5`）。普通缺所属、模糊 PB 不联网。当前归一化策略版本为 `whole-group-cross-check/11`。
 
 严重 unresolved 或技术失败才排队批次告警，赛事所有终态排队总结；邮件中写导入条数、修复操作数、计划修复数与自然语言 unresolved。dry_run 实际修复数是 0。汇报由模板生成，不为统计调用 LLM。SMTP 失败持久重试，Message-ID 稳定，但不保证提供方端到端恰好一次。
 
@@ -174,7 +176,15 @@ organizationResearch 逐对象记录候选数、进入原因及结果，normaliz
 
 同音只是召回线索，不同所属不能单独排除转校。汉字差异大且无其他关联可以解释排除；只差一同音字或疑似 OCR/误录需指出具体疑点，不能仅按相同字数匹配。match 仍需独立身份依据，distinct 须能排除所有候选；unresolved 中存在中高可能性候选时，即使只有一个候选也可进入重型。全低可能性不再因人数多自动联网；生日冲突和实质交叉冲突保留升级入口。旧结果缺少评估时沿用原人数兜底，新生产响应必填。
 
-逐候选解释随 decision 传给交叉及重型，明确它是待验证假设而非独立证据。`personIdentityTriage`、`personResearchRouting` 保留每项判断及研究进入/跳过原因。该策略最初引入于 `whole-group-cross-check/8`，当前策略版本已演进至 `whole-group-cross-check/10`。
+逐候选解释随 decision 传给交叉及重型，明确它是待验证假设而非独立证据。`personIdentityTriage`、`personResearchRouting` 保留每项判断及研究进入/跳过原因。该策略最初引入于 `whole-group-cross-check/8`，当前策略版本已演进至 `whole-group-cross-check/11`。
+
+### 治理 v2 增强（2026-12-14，策略 /11）
+
+1. **`unknown` 组织正式查表复用**：来源组织类型为 `unknown` 时，先按规范名称与别名在已存正式组织（初中/高中/大学/实业团/都道府县代表/学连选拔）中做精确查找；仅当命中唯一正式组织时复用其 ID、同步保存来源映射，并在下游赛果/Membership 环节沿用该正式组织的真实类型；未命中或存在多候选时保持纯文本 `organizationNameSnapshot`，不自动建组织也不触发 LLM。`club`/`company` 仍固定保持纯文本快照。
+2. **无争议直通与有界并发**：当规则阶段完成全部归一化且无待判项、无同场重人、无新建组织/合并操作且无 unresolved/告警时，`prepare_cross_check` 直接路由到 `finalize_normalization`，跳过 `normalization_cross_check` LLM 调用。单实体联网研究（`organization_network_research`、`normalization_deep_research`、`research_membership_conflicts`）支持有界并发，默认 `GOVERNANCE_RESEARCH_CONCURRENCY=2`（上限 `5`），结果严格按输入顺序汇总。
+3. **超大批次分片与候选召回扩展**：`lightBatch`、`adjudicate`、`reassess` 按单项上限（`40` 项 / `240 KB`）自动分片，`crossCheck` 按 `organizationKey` 分组并按 `60` 行 / `240 KB` 自动分片，避免超大批次撑爆单次请求窗口。候选召回新增外文名片假名↔拉丁文及倒序匹配（如 `Alexander MUTISO` ↔ `アレクサンダー・ムティソ`、`ガユ・サミュエル` ↔ `サミュエル・ガユ`）以及纯汉字单字笔误/漏字召回（如 `吉田悠騎` ↔ `吉田悠基`、`佐藤大` ↔ `佐藤大樹`，要求较长侧 ≥4 字且较短侧 ≥3 字）；召回结果仅进入轻量分流，确定性自动匹配仍严格遵循精确姓名校验。
+4. **数据库内联载荷存储（`payloadGzip`）**：`submit` 默认将 gzip 压缩后的批次载荷直接存入 `governance."GovernanceBatch"."payloadGzip"`（并保留 `payloadHash` 校验），读取时优先读取数据库内联字节，仅当历史批次 `payloadGzip IS NULL` 且配置了 `GOVERNANCE_PAYLOAD_DIR` 时回退磁盘文件。
+5. **人工复核决策事务回放（`cli.ts resolve`）**：支持按 `governance-resolution/1` JSON 文件执行 `merge_person`（含可选 `profilePatch`）、`merge_organization`、`bind_race_result_person`、`bind_race_result_organization`、`resolve_finding`。默认 dry-run 并在事务末回滚校验；`--apply` 需显式启用 `GOVERNANCE_WRITE_ENABLED=true`，在单一事务内自动合并去重完全一致的 `Membership`、写入 `AuditLog`、更新 `GovernanceFinding` 状态、重算 `GovernanceBatch`/`EventImportTask` 的 `summary` 与 `status`，并推进 `CacheInvalidation`。
 
 
 ### 统一模型 API 错误诊断（2026-11-13，Issue #26）
