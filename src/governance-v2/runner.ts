@@ -197,8 +197,12 @@ export class EventRunner {
             outputCostPerMillionUsd: this.options.outputCostPerMillionUsd ?? this.options.research?.outputCostPerMillionUsd,
           }),
       )));
+      const isMembershipOnly = task.inputManifest.agentMode === "membership_only";
+      let cachedContext: import("./contracts.js").Context | undefined;
+      const loadContext = async () =>
+        (cachedContext ??= await this.db.loadContext(task, input, isMembershipOnly));
       const graphDeps = {
-        loadContext: () => this.db.loadContext(task, input),
+        loadContext,
         research,
         researchConcurrency: this.options.researchConcurrency ?? 2,
         checkpointer: this.saver,
@@ -212,7 +216,7 @@ export class EventRunner {
           );
         },
       };
-      const graph = task.inputManifest.agentMode === "membership_only"
+      const graph = isMembershipOnly
         ? buildMembershipGraph({ ...graphDeps, resolveOrganizations: true })
         : task.inputManifest.agentMode === "person_facts_only"
           ? buildPersonFactsGraph(graphDeps)
@@ -233,12 +237,12 @@ export class EventRunner {
         if (snapshot.values?.plan && !snapshot.next.length) {
           // 重新执行纯计划装配，使旧 checkpoint 应用当前存储契约；不重跑模型判断。
           const state = snapshot.values as BatchGraphState;
-          plan = state.context && state.resolution && state.membership && state.facts
-            ? buildPlan(batch.id, input, state.context, state.resolution, state.membership, state.facts, task.mode)
+          plan = state.resolution && state.membership && state.facts
+            ? buildPlan(batch.id, input, state.context ?? (await loadContext()), state.resolution, state.membership, state.facts, task.mode)
             : state.plan;
         }
-        else if (task.inputManifest.agentMode === "membership_only") {
-          const context = await this.db.loadContext(task, input, true);
+        else if (isMembershipOnly) {
+          const context = await loadContext();
           const organizationMap = Object.fromEntries(input.organizations.map(o => {
             const sourceKey = o.sourceKey ?? `org:${normalizeName(o.name)}`;
             const mapped = context.sourceMappings.find(m => m.sourceId === input.sourceId && m.entityType === "organization" && m.sourceKey === sourceKey)?.organizationId;
@@ -259,11 +263,11 @@ export class EventRunner {
           };
           const resolution: Resolution = { organizationMap, personMap, findings: [], changes: [], metrics: emptyMetrics() };
           const result = await invokeGraph(snapshot.values?.batchId ? null : {
-            batchId: batch.id, input: membershipInput, context, resolution, mode: task.mode,
+            batchId: batch.id, input: membershipInput, resolution, mode: task.mode,
           });
-          plan = await buildMembershipOnlyPlan(batch.id, result.input, result.context, result.resolution, task.mode, research, result.membership);
+          plan = await buildMembershipOnlyPlan(batch.id, result.input, result.context ?? context, result.resolution, task.mode, research, result.membership);
         } else if (task.inputManifest.agentMode === "person_facts_only") {
-          const context = await this.db.loadContext(task, input);
+          const context = await loadContext();
           const personMap = resolveMappedPeople(input, context);
           const identityFindings = input.rows.filter(row => !personMap[row.key]).map(row => ({
             key: `person_facts_identity:${row.key}`,
@@ -278,7 +282,7 @@ export class EventRunner {
           }));
           const resolution: Resolution = { organizationMap: {}, personMap, findings: [], changes: [], metrics: emptyMetrics() };
           const result = await invokeGraph(snapshot.values?.facts ? null : {
-            batchId: batch.id, input, context, resolution, mode: task.mode,
+            batchId: batch.id, input, resolution, mode: task.mode,
           });
           plan = buildPersonFactsOnlyPlan(batch.id, input, context, resolution, task.mode, result.facts, identityFindings);
         } else {
