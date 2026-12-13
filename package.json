@@ -26,7 +26,6 @@
   },
   "dependencies": {
     "@langchain/langgraph": "^1.0.2",
-    "@langchain/langgraph-checkpoint": "^1.2.2",
     "@langchain/langgraph-checkpoint-postgres": "^1.1.2",
     "@langchain/core": "^1.1.48",
     "@prisma/adapter-pg": "^7.8.0",

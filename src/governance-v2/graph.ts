@@ -78,6 +78,15 @@ export function route_person_facts_agent(
     ? "verify_person_facts"
     : "aggregate_governance_result";
 }
+function wrapNode(deps: { onNode?: (name: string) => Promise<void>; failAfter?: string }) {
+  return <T>(name: string, fn: (state: BatchGraphState) => T | Promise<T>) => async (state: BatchGraphState) => {
+    await deps.onNode?.(name);
+    const value = await fn(state);
+    if (deps.failAfter === name) throw new Error(`Injected interruption at ${name}`);
+    return value;
+  };
+}
+
 export function buildMembershipGraph(deps: {
   resolveOrganizations?: boolean;
   research: Researcher;
@@ -85,12 +94,7 @@ export function buildMembershipGraph(deps: {
   onNode?: (name: string) => Promise<void>;
   failAfter?: string;
 }) {
-  const node = <T>(name: string, fn: (s: BatchGraphState) => T | Promise<T>) => async (s: BatchGraphState) => {
-    await deps.onNode?.(name);
-    const result = await fn(s);
-    if (deps.failAfter === name) throw new Error(`Injected interruption at ${name}`);
-    return result;
-  };
+  const node = wrapNode(deps);
   return new StateGraph(State)
     .addNode("resolve_membership_organizations", node("resolve_membership_organizations", async s => ({
       resolution: await resolveMembershipOrganizations(s.batchId, s.input, s.context, s.resolution, deps.research),
@@ -140,15 +144,7 @@ export function buildBatchGraph(deps: {
   failAfter?: string;
 }) {
   // 统一包装节点，保证进度记录和测试中断都发生在同一入口。
-  const node =
-    <T>(name: string, fn: (state: BatchGraphState) => Promise<T> | T) =>
-    async (state: BatchGraphState) => {
-      await deps.onNode?.(name);
-      const value = await fn(state);
-      if (deps.failAfter === name)
-        throw new Error(`Injected interruption at ${name}`);
-      return value;
-    };
+  const node = wrapNode(deps);
   const membershipGraph = buildMembershipGraph({ ...deps, checkpointer: undefined });
   const factsGraph = buildPersonFactsGraph(deps);
   // 个人事实图保持轻量：规则先筛选 PB/事实候选，冲突研究节点后续只接收
@@ -182,7 +178,7 @@ export function buildBatchGraph(deps: {
       const normalization = await lightBatch("organization", s.normalization, base, s.context, deps.research);
       return { normalization, resolution: await projectNormalization(s.batchId, s.input, s.context, normalization, metrics, false) };
     }))
-    .addNode("person_rules", node("person_resolve_identity", async s => {
+    .addNode("person_rules", node("person_rules", async s => {
       const normalization = structuredClone(s.normalization), metrics = structuredClone(s.resolution.metrics);
       const resolution = await projectNormalization(s.batchId, s.input, s.context, normalization, metrics, true);
       metrics.ruleDecisions += s.input.rows.length;
@@ -271,12 +267,7 @@ export function buildPersonFactsGraph(deps: {
   onNode?: (name: string) => Promise<void>;
   failAfter?: string;
 }) {
-  const node = <T>(name: string, fn: (state: BatchGraphState) => T | Promise<T>) => async (state: BatchGraphState) => {
-    await deps.onNode?.(name);
-    const value = await fn(state);
-    if (deps.failAfter === name) throw new Error(`Injected interruption at ${name}`);
-    return value;
-  };
+  const node = wrapNode(deps);
   return new StateGraph(State)
     .addNode("compare_person_facts", node("compare_person_facts", s => ({
       facts: verifyFacts(s.batchId, s.input, s.context, s.resolution),

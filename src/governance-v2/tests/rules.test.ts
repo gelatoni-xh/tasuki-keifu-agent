@@ -4,10 +4,14 @@ import {
   academicWindow,
   adjacentSchoolWindow,
   fillUnknownDates,
+  isDnsRow,
   markMillis,
   membershipConflict,
+  normalizeName,
+  normalizeSearchName,
   shouldUpdatePB,
 } from "../rules.js";
+import { adaptRacePayload } from "../legacy-adapter.js";
 import {
   batchInputSchema,
   manifestSchema,
@@ -450,4 +454,39 @@ test("membership provider failures block; incomplete corrections do not partiall
   ], split: null }, evidence: [] }));
   assert.ok(result.findings.some(f => f.status === "unresolved"));
   assert.equal(result.changes.filter(c => c.operation.kind === "membership").length, 0);
+});
+
+test("isDnsRow recognizes Japanese absence markers, variant kanji search stays separate from exact match, and legacy adapter skips club/company memberships", () => {
+  assert.equal(isDnsRow({ notes: "DNS" }), true);
+  assert.equal(isDnsRow({ notes: "欠場" }), true);
+  assert.equal(isDnsRow({ mark: "欠" }), true);
+  assert.equal(isDnsRow({ mark: "14:10.00" }), false);
+
+  assert.equal(normalizeSearchName("野﨑翔太郎"), normalizeSearchName("野崎翔太郎"));
+  assert.equal(normalizeSearchName("髙橋"), normalizeSearchName("高橋"));
+  assert.notEqual(normalizeName("野﨑翔太郎"), normalizeName("野崎翔太郎"));
+
+  const adapted = adaptRacePayload(
+    {
+      sourceId: "src",
+      raceSlug: "race-1",
+      entries: [
+        {
+          displayNameJa: "選手A",
+          raceOrganizationSlug: "team-club",
+          raceOrganizationNameJa: "架空クラブ",
+          raceOrganizationType: "club",
+          affiliationOrganizationSlug: "corp-co",
+          affiliationOrganizationNameJa: "架空株式会社",
+          affiliationOrganizationType: "company",
+          universitySlug: "u-1",
+          universityNameJa: "架空大学",
+        },
+      ],
+    },
+    { unitType: "heat", unitKey: "1", sequence: 0 },
+  );
+  assert.deepEqual(adapted.rows[0].memberships, [
+    { organizationKey: "u-1", type: "enrolled", endState: "unknown" },
+  ]);
 });

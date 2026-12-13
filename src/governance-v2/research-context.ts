@@ -8,20 +8,17 @@ export function withBusinessResearchContext(
 ): Researcher {
   return async (request, metrics) => {
     // Organization verification needs compact identity context, not a full merge footprint.
-    if (request.kind === "organization_identity" || request.allowNetwork === false) return research(request, metrics);
-    if (request.kind !== "person_identity")
+    if (request.kind !== "person_identity" || request.allowNetwork === false)
       return research(request, metrics);
-    const person = request.kind === "person_identity",
-      column = person ? "personId" : "organizationId";
     const results = (
       await db.readPool.query(
-        `SELECT id,"${column}" AS "entityId","raceId","organizationId","gradeAtRace" FROM public."RaceResult" WHERE "${column}"=ANY($1::text[]) ORDER BY "raceId" LIMIT 101`,
+        'SELECT id,"personId" AS "entityId","raceId","organizationId","gradeAtRace" FROM public."RaceResult" WHERE "personId"=ANY($1::text[]) ORDER BY "raceId" LIMIT 101',
         [request.allowedIds],
       )
     ).rows;
     const refs = (
       await db.readPool.query(
-        `SELECT id,"${column}" AS "entityId","sourceId","sourceEntityType","sourceEntityKey" FROM public."SourceReference" WHERE "${column}"=ANY($1::text[]) LIMIT 101`,
+        'SELECT id,"personId" AS "entityId","sourceId","sourceEntityType","sourceEntityKey" FROM public."SourceReference" WHERE "personId"=ANY($1::text[]) LIMIT 101',
         [request.allowedIds],
       )
     ).rows;
@@ -31,7 +28,7 @@ export function withBusinessResearchContext(
     }
     const memberships = (
       await db.readPool.query(
-        `SELECT id,"personId","organizationId",type,"startDate","endDate" FROM public."Membership" WHERE "${column}"=ANY($1::text[]) LIMIT 101`,
+        'SELECT id,"personId","organizationId",type,"startDate","endDate" FROM public."Membership" WHERE "personId"=ANY($1::text[]) LIMIT 101',
         [request.allowedIds],
       )
     ).rows;
@@ -68,7 +65,6 @@ export function withBusinessResearchContext(
           ),
         );
       if (
-        !person ||
         !s ||
         !request.allowedIds.includes(s.fromPersonId) ||
         !subset(s.raceResultIds, results) ||
@@ -91,25 +87,11 @@ export function withBusinessResearchContext(
         raceOwners.set(r.raceId, r.entityId);
         return false;
       });
-      if (person && collision)
+      if (collision)
         return {
           stopReason: "merge_requires_resolving_overlapping_results",
           evidence: result.evidence,
         };
-      if (!person) {
-        const ids = [answer.targetId, ...answer.duplicateIds];
-        const teams = (
-          await db.readPool.query(
-            'SELECT "competitionEditionId" FROM public."TeamCompetitionResult" WHERE "organizationId"=ANY($1::text[]) GROUP BY "competitionEditionId" HAVING count(*)>1 LIMIT 1',
-            [ids],
-          )
-        ).rowCount;
-        if (teams)
-          return {
-            stopReason: "merge_requires_resolving_team_result_collision",
-            evidence: result.evidence,
-          };
-      }
     }
     return result;
   };

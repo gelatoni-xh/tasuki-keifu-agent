@@ -264,7 +264,7 @@ test("persisted checkpoint resumes an interrupted subgraph with a new runner ins
       writeEnabled: true,
       researcher: noResearch,
       maxAttempts: 1,
-      failAfterNode: "person_resolve_identity",
+      failAfterNode: "person_rules",
     }).run(id),
     /Injected/,
   );
@@ -405,7 +405,7 @@ test("payload tampering is detected before governance", async () => {
   assert.equal(alert.batchId, (await db.batches(id))[0].id);
 });
 
-test("identity unresolved still imports all rows and emits a batch alert", async () => {
+test("identity unresolved skips unconfirmed race results and emits a batch alert", async () => {
   await pool.query(`INSERT INTO public."Person" (id,slug,"displayNameJa","updatedAt") VALUES('p2','second-athlete','試験太郎',now());
     INSERT INTO public."Membership" (id,"personId","organizationId",type,"updatedAt") VALUES('mp','p','u','enrolled',now()),('mp2','p2','u','enrolled',now());
     DELETE FROM public."SourceReference";`);
@@ -421,12 +421,13 @@ test("identity unresolved still imports all rows and emits a batch alert", async
     }),
   }).run(id);
   assert.equal(report?.status, "completed_with_unresolved");
-  assert.equal(report?.importedRows, 1);
+  assert.equal(report?.plannedRows, 1);
+  assert.equal(report?.importedRows, 0);
   assert.equal(researchCalls, 1);
   assert.equal(
     (await pool.query('SELECT count(*)::int AS n FROM public."RaceResult"'))
       .rows[0].n,
-    1,
+    0,
   );
   assert.equal(
     (
@@ -887,4 +888,61 @@ test("standalone organization prerequisites persist atomically only in apply and
     assert.equal(audit.metrics.membershipOrganizations.matched, 1);
     assert.equal((await pool.query('SELECT count(*)::int n FROM public."RaceResult"')).rows[0].n, 0);
   }
+});
+
+test("failed tasks persist summary and codeCommitSha; apply skips observation source_mapping for unresolved rows without FK errors", async () => {
+  const failId = await db.submit(manifest("fail-summary-check"), store);
+  await assert.rejects(
+    new EventRunner(db, store, saver, {
+      writeEnabled: true,
+      researcher: noResearch,
+      maxAttempts: 1,
+      failAfterNode: "person_rules",
+      codeCommitSha: "abc1234",
+    }).run(failId),
+    /Injected/,
+  );
+  const failedTask = (await pool.query('SELECT status,summary,"errorMessage" FROM governance."EventImportTask" WHERE id=$1', [failId])).rows[0];
+  assert.equal(failedTask.status, "failed");
+  assert.ok(failedTask.summary, "failed task should persist summary");
+  assert.equal(failedTask.summary.status, "failed");
+  assert.equal(failedTask.summary.observability.codeCommitSha, "abc1234");
+  const failedAttempt = (await pool.query('SELECT metrics FROM governance."BatchAttempt" WHERE "batchId" IN (SELECT id FROM governance."GovernanceBatch" WHERE "eventTaskId"=$1)', [failId])).rows[0];
+  assert.equal(failedAttempt.metrics.currentNode, "person_rules");
+  assert.equal(failedAttempt.metrics.codeCommitSha, "abc1234");
+
+  // Unresolved identity row without sourceKey must not break apply on SourceReference FK.
+  await pool.query(`INSERT INTO public."Person"(id,slug,"displayNameJa","displayNameJaSearch","updatedAt") VALUES
+    ('dup-nozaki-1','nozaki-1','野﨑翔太郎','野﨑翔太郎',now()),
+    ('dup-nozaki-2','nozaki-2','野崎翔太郎','野崎翔太郎',now());
+    INSERT INTO public."Organization"(id,slug,"nameJa",type,"updatedAt") VALUES
+    ('hs-suffix','hs-suffix','白鴎大学足利高等学校','high_school',now());`);
+  const input = manifestSchema.parse(manifest("unresolved-obs-apply"));
+  input.batches = input.batches.slice(0, 1);
+  input.batches[0].organizations = [
+    { key: "u", name: "架空大学", type: "university" },
+    { key: "hs", name: "白鴎大学足利高校", type: "high_school" },
+  ];
+  input.batches[0].rows = [
+    { key: "ok", sourceKey: "athlete-1", name: "試験太郎", organizationKey: "u", mark: "28:10.00", rank: 1, memberships: [], pbs: [] },
+    { key: "ambig", name: "野崎翔太郎", organizationKey: "hs", mark: "29:00.00", rank: 2, memberships: [], pbs: [] },
+  ];
+  const ctxLoaded = await db.loadContext({ id: "t", mode: "apply", status: "running", inputManifest: { version: "event-governance/1", eventEditionId: "e" }, leaseToken: "l", manifestHash: "h" }, input.batches[0]);
+  assert.ok(ctxLoaded.people.some(p => p.id === "dup-nozaki-1"), "variant kanji person should be recalled by SQL");
+  assert.ok(ctxLoaded.organizations.some(o => o.id === "hs-suffix"), "normalized suffix school should be recalled by SQL");
+
+  const okId = await db.submit(input, store);
+  const report = await new EventRunner(db, store, saver, {
+    writeEnabled: true,
+    researcher: stagedFixture(async () => ({
+      answer: { verdict: "unresolved", targetId: null, duplicateIds: [], reason: "同名异体字待确认", evidence: [], corrections: [], split: null },
+      evidence: [],
+    })),
+    codeCommitSha: "abc1234",
+  }).run(okId);
+  assert.equal(report?.status, "completed_with_unresolved");
+  assert.equal(report?.importedRows, 1);
+  assert.equal(report?.plannedRows, 2);
+  assert.equal((await pool.query('SELECT count(*)::int n FROM public."RaceResult"')).rows[0].n, 1);
+  assert.equal((await pool.query('SELECT count(*)::int n FROM public."Person" WHERE id LIKE \'gov_%\'')).rows[0].n, 0);
 });

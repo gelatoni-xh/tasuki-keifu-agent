@@ -8,7 +8,7 @@
 
 1. 大会、開催回、Race、Source はメインサイトの業務データベースに事前登録してください。このサービスは大会の枠を作成せず、旧大会取込の書込処理も呼び出しません。
 2. タスクには明示的なバッチを含めます。各バッチに `unitType`（`leg`、`heat`、`group`）、`unitKey`、`sequence`、`raceSlug` とソースデータを指定します。
-3. 説明可能な正規化と確定的な照合はルールで処理します。残った同一性の疑問は、全件一括の軽量正規化を経て、予算を設定した調査に進みます。交差検証で組織と選手の判断の矛盾を確認します。独立した組織情報によって対応関係が変わった場合は、影響を受けた選手だけを一度再評価し、グラフを循環させません。
+3. 説明可能な正規化と確定的な照合はルールで処理します。残った同一性の疑問は、全件一括の軽量正規化を経て、条件と有限リトライを備えた調査に進みます。交差検証で組織と選手の判断の矛盾を確認します。独立した組織情報によって対応関係が変わった場合は、影響を受けた選手だけを一度再評価し、グラフを循環させません。DNS は競技結果の状態（非出場）として保持しつつ、通常行と同じガバナンス経路で処理します。
 4. 大会タスク内のバッチは順番に実行します。重大な unresolved は根拠とともに保存して通知対象にできますが、確認済みの同一人物として自動確定しません。それ以外の unresolved は、有効な行の処理を妨げません。
 5. `dry_run` は業務テーブルを書き換えず、計画とレポートを作成します。内容を確認した後、新しい `requestKey` で `apply` タスクを登録してください。apply は独立した読み取り・書き込み接続と制御されたトランザクションを使います。
 
@@ -38,7 +38,7 @@ GOVERNANCE_MAIN_REPO=/path/to/tasuki-keifu bash scripts/test-governance-integrat
 - `GOVERNANCE_PAYLOAD_DIR`：バッチ原文を保存する絶対パス。
 - `GOVERNANCE_WRITE_ENABLED`：サーバーの `.env.governance` で `true` にすると書き込みを有効化し、`false` にすると apply タスクを保留します。dry-run は実行でき、デプロイ時に設定を維持・検証します。
 - `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`GOVERNANCE_RESEARCH_MODEL`：任意の明示的な調査モデル設定。モデルがなくてもルール処理は動作し、調査が必要な重大事項は unresolved のまま残ります。
-- `GOVERNANCE_RESEARCH_REQUESTS`、`GOVERNANCE_RESEARCH_TIMEOUT_MS`：バッチごとの調査リクエスト上限とタイムアウト。
+- `GOVERNANCE_RESEARCH_TIMEOUT_MS`：1 回あたりの調査リクエストのタイムアウト（バッチ内の論理リクエスト上限は設けず、1 リクエスト最大 3 回試行）。
 - `GOVERNANCE_MAIL_ENABLED`、`MAIL_CONFIG`：メール worker の明示的な有効化と SMTP/Resend 設定。
 
 環境変数テンプレートは [`deploy/governance-v2.env.example`](deploy/governance-v2.env.example) にあります。認証情報や本番接続文字列をコミットしないでください。

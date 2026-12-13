@@ -49,11 +49,11 @@
 }
 ```
 
-已完成赛事的补充治理可以将 `agentMode` 设为 `membership_only`。该模式复用已有来源映射和业务档案，只执行 Membership 治理，不重复写入成绩或重评人物身份。对已确认人物引用的未映射学校/实业团，先复用组织规则、轻量判断，必要时联网消歧；名称包含仅用于召回，不授权绑定。可靠来源无候选时可按原文建组织；有候选仍不确定则保持 unresolved，不偷偷新建。组织、别名和来源映射与 Membership 一起交由 Writer 保存，真实模型调用和组织解决计数写入观测。此入口不执行全流程的交叉核查，完整 Graph 保持原有流程。
+已完成赛事的补充治理可以将 `agentMode` 设为 `membership_only` 或 `person_facts_only`。`membership_only` 复用已有来源映射和业务档案，经独立 `membership_governance_graph` 执行 Membership 治理，不重复写入成绩或重评人物身份。对已确认人物引用的未映射学校/实业团，先复用组织规则、轻量判断，必要时联网消歧；名称包含仅用于召回，不授权绑定。可靠来源无候选时可按原文建组织；有候选仍不确定则保持 unresolved，不偷偷新建。组织、别名和来源映射与 Membership 一起交由 Writer 保存，真实模型调用和组织解决计数写入观测。`person_facts_only` 经 `person_facts_graph` 仅治理出生日期、出身地、登录陆协与 PB（不调 LLM），未映射或同名多候选人物保留为 `identity_unresolved` 不写入。两种单跑模式均不执行全流程交叉核查，完整 Graph 保持原有流程。
 
 unitType 支持 leg/heat/group；sequence 非负且任务内唯一，按数字排序。多区/组添加 batches，各批显式给自己的 raceSlug/来源/行键；不猜数组顺序。sourceKey 只有来源确实提供稳定人物 ID 时才填，不能将姓名或跨赛事不稳定行号冒充人物 ID。缺失时生成来源赛事观察映射，仍可利用姓名/学校等证据归一。
 
-组织 key、行 key 任务批内分别唯一，所属引用必须在该批 organizations 里。结构损坏直接报错，不静默丢行。业务疑难允许未知日期、空 PB、未知组织类型；unresolved 不阻断有效输入导入。已撤回的第 103 回箱根预选数据仍不允许导入。
+组织 key、行 key 任务批内分别唯一，所属引用必须在该批 organizations 里。结构损坏直接报错，不静默丢行。业务疑难允许未知日期、空 PB、未知组织类型；普通 unresolved 不阻断有效输入导入，身份 unresolved 行不写入临时人物、人物来源映射和正式赛果（保留 Finding 待复核）。女子赛事仍不在当前导入范围内。
 
 PB 规则：身份已解决、同项目成绩可解析且来源可靠度至少为 3 时，空值补齐，已有可比较 PB 仅在新成绩更快时更新；不要求新来源评级不低于旧来源，也不因资料日期较旧拒绝更快成绩。同批多个候选只保留最快值。相同或更慢正常跳过；来源缺失或低于门槛、成绩无法解析、现有 PB 无法比较仍输出 unresolved。来源与变更审计照常保留。
 
@@ -116,7 +116,7 @@ node --import tsx src/governance-v2/cli.ts cleanup-checkpoints
 
 worker 通过数据库租约领取任务，赛事内严格串行。有限技术重试耗尽后任务失败、后续区组不执行；排查并 retry 后从未完成处恢复。已完成区组不再写入，提交后崩溃只补收尾。leaseToken fencing 阻止过时 worker 提交。输入文件损坏须修复持久存储里的原对象，不能绕过 hash 校验。
 
-研究不设置每批逻辑请求预算；所有被路由到 LLM 的 unresolved 都必须至少获得一次对应阶段的判断。六类 LLM 请求最多首次加两次重试，退避 250ms/500ms；重试按单次请求保留有限上限，不因正常 unresolved 反复调用。暂时网络故障、超时、408/409/429/5xx、不完整响应和 JSON/schema/引用错误可重试；正常 unresolved、拒答、配置、输入过大、400/401/403 不重试。批量响应按输入候选与证据约束并逐项检查作用域，重试附安全错误反馈。researchCalls 记录 attemptNo/maxAttempts/retryReason/retryExhausted；报告与邮件区分 LLM 重试和批次重试，累计全部尝试的调用与 tokens。超时由 GOVERNANCE_RESEARCH_TIMEOUT_MS 配置。普通缺所属、模糊 PB 不联网。归一化策略 whole-group-cross-check/8。
+研究不设置每批逻辑请求预算；所有被路由到 LLM 的 unresolved 都必须至少获得一次对应阶段的判断。六类 LLM 请求最多首次加两次重试，退避 250ms/500ms；重试按单次请求保留有限上限，不因正常 unresolved 反复调用。暂时网络故障、超时、408/409/429/5xx、不完整响应和 JSON/schema/引用错误可重试；正常 unresolved、拒答、配置、输入过大、400/401/403 不重试。批量响应按输入候选与证据约束并逐项检查作用域，重试附安全错误反馈。researchCalls 记录 attemptNo/maxAttempts/retryReason/retryExhausted；报告与邮件区分 LLM 重试和批次重试，累计全部尝试的调用与 tokens。超时由 GOVERNANCE_RESEARCH_TIMEOUT_MS 配置。普通缺所属、模糊 PB 不联网。当前归一化策略版本为 `whole-group-cross-check/10`。
 
 严重 unresolved 或技术失败才排队批次告警，赛事所有终态排队总结；邮件中写导入条数、修复操作数、计划修复数与自然语言 unresolved。dry_run 实际修复数是 0。汇报由模板生成，不为统计调用 LLM。SMTP 失败持久重试，Message-ID 稳定，但不保证提供方端到端恰好一次。
 
@@ -144,7 +144,7 @@ bash scripts/test-governance-integration.sh
 
 ## 下游依赖与观测修复（2026-11-13）
 
-当前来源行的 DNS（notes 或 mark）不进入选手轻量/深度身份研究，也不代表实际出场；但 DNS 的学校/实业团代表信息仍可作为 Membership 来源。能够由安全规则确认的映射仍保留，否则保留独立来源档案与成绩状态。历史 DNS 仍可作为身份线索。
+当前版本中 DNS 已统一进入常规治理路径（不再跳过人物研究、Membership 或个人事实），仅保留为成绩状态（`isStarter=false`），不代表实际出场；`normalizationDnsSkipped` 固定为空数组，保留字段仅为兼容旧观测结构。历史 DNS 仍可作为身份线索。
 
 组织轻量/追加裁决仍未确认时，挂起该组织所有关联选手的暂定匹配，不能仅因组织 ID 未变化而跳过失效处理。未确认的依赖不进入选手追加复核或重型研究；确认后只复核受影响选手一次。交叉校验保留相关证据，移除其他组织/人物的已知无关引用；未知引用、越界目标仍是阻碍项。引用相关性检查是实体范围校验，不是对模型推理正确性的保证。
 
@@ -156,7 +156,7 @@ Membership 的 API/解析失败传播为技术失败；同一回答中的日期�
 
 DAG 顺序为：组织规则 → 组织整组轻量 → 选手规则 → 选手整组轻量 → 全组交叉校验 → 组织追加裁决 → **单组织网络核验** → 受影响选手一次复核 → 选手深度研究 → Membership / 人物事实。没有回边。
 
-组织轻量 unresolved 或组织问题追加裁决未解决时进入网络核验，候选只有一个也可进入；没有疑问的新组织不为补齐资料自动搜索。每次请求仅包含一个来源组织、候选、赛事日期和问题摘要，不附带全库合并足迹或暂定人物匹配。复用已有模型路由、持久请求日志和每批研究预算（默认 3 次），与后续选手/Membership 重型研究共享；按输入组织顺序处理，预算耗尽的对象保留 unresolved。
+组织轻量 unresolved 或组织问题追加裁决未解决时进入网络核验，候选只有一个也可进入；没有疑问的新组织不为补齐资料自动搜索。每次请求仅包含一个来源组织、候选、赛事日期和问题摘要，不附带全库合并足迹或暂定人物匹配。复用已有模型路由、持久请求日志和单请求有限重试（无每批逻辑预算上限），按输入组织顺序处理。
 
 只接受 match / distinct / unresolved；match 限于候选 ID。确认结论必须包含实际 web_search_call 和响应中可追溯 URL、非空引文；不能自动合并、拆分或推断履历。工具返回 URL 只能验证来源可追溯，不保证引文事实正确。模型未执行搜索或没有可引用来源时保留 unresolved，API/响应故障仍作为阻碍项。
 
@@ -174,7 +174,7 @@ organizationResearch 逐对象记录候选数、进入原因及结果，normaliz
 
 同音只是召回线索，不同所属不能单独排除转校。汉字差异大且无其他关联可以解释排除；只差一同音字或疑似 OCR/误录需指出具体疑点，不能仅按相同字数匹配。match 仍需独立身份依据，distinct 须能排除所有候选；unresolved 中存在中高可能性候选时，即使只有一个候选也可进入重型。全低可能性不再因人数多自动联网；生日冲突和实质交叉冲突保留升级入口。旧结果缺少评估时沿用原人数兜底，新生产响应必填。
 
-逐候选解释随 decision 传给交叉及重型，明确它是待验证假设而非独立证据。`personIdentityTriage`、`personResearchRouting` 保留每项判断及研究进入/跳过原因。策略为 `whole-group-cross-check/8`，保留历史尝试；本次未重跑赛事，真实效果待观测。
+逐候选解释随 decision 传给交叉及重型，明确它是待验证假设而非独立证据。`personIdentityTriage`、`personResearchRouting` 保留每项判断及研究进入/跳过原因。该策略最初引入于 `whole-group-cross-check/8`，当前策略版本已演进至 `whole-group-cross-check/10`。
 
 
 ### 统一模型 API 错误诊断（2026-11-13，Issue #26）

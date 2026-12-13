@@ -39,7 +39,7 @@ jobs:
 
       - name: Build deploy image archive
         run: |
-          docker build -t tasuki-keifu-agent:latest .
+          docker build --build-arg GIT_COMMIT_SHA="${{ github.sha }}" -t tasuki-keifu-agent:latest .
           docker save tasuki-keifu-agent:latest | gzip > tasuki-keifu-agent-image.tar.gz
 
       - name: Copy deployment files
