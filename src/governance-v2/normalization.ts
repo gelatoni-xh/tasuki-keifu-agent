@@ -7,8 +7,141 @@ import type { Researcher, ResearchOutcome, ResearchRequest } from "./research.js
 import { batchAnswerSchema, crossAnswerSchema } from "./research.js";
 import { buildCrossCheckInput } from "./cross-check-input.js";
 import { normalizeName } from "./rules.js";
+import { mapWithConcurrency } from "./config.js";
 
-export const NORMALIZATION_POLICY_VERSION = "whole-group-cross-check/10";
+export const NORMALIZATION_POLICY_VERSION = "whole-group-cross-check/11";
+export const MAX_BATCH_LLM_ITEMS = 40;
+export const MAX_BATCH_LLM_BYTES = 240_000;
+export const MAX_CROSS_CHECK_ROWS = 60;
+
+export type ChunkLimits = {
+  maxItems?: number;
+  maxBytes?: number;
+  maxRows?: number;
+};
+
+export function shouldSkipNormalizationCrossCheck(
+  input: BatchInput,
+  state: NormalizationState,
+  resolution: Resolution,
+): boolean {
+  if (!input.rows.length && !input.organizations.length) return true;
+  if (Object.keys(state.requests).length > 0) return false;
+  if (resolution.findings.some((f) => f.status === "unresolved")) return false;
+  if (resolution.findings.some((f) => f.code === "organization_duplicate_candidates")) return false;
+  if (resolution.metrics.normalizationWarnings?.length) return false;
+  const personIds = Object.values(resolution.personMap);
+  if (new Set(personIds).size !== personIds.length) return false;
+  if (
+    resolution.changes.some((c) =>
+      ["merge_person", "merge_organization", "split_person", "create_organization"].includes(
+        c.operation.kind,
+      ),
+    )
+  )
+    return false;
+  return true;
+}
+
+export function chunkBatchRequests(
+  requests: ResearchRequest[],
+  ctx: Context,
+  limits: ChunkLimits = {},
+): ResearchRequest[][] {
+  const maxItems = Math.max(1, limits.maxItems ?? MAX_BATCH_LLM_ITEMS);
+  const maxBytes = Math.max(4_096, limits.maxBytes ?? MAX_BATCH_LLM_BYTES);
+  const chunks: ResearchRequest[][] = [];
+  let current: ResearchRequest[] = [];
+  let currentBytes = 0;
+  for (const r of requests) {
+    const itemBytes = Buffer.byteLength(JSON.stringify(itemsFor([r], ctx)[0]), "utf8");
+    if (current.length > 0 && (current.length >= maxItems || currentBytes + itemBytes > maxBytes)) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(r);
+    currentBytes += itemBytes;
+  }
+  if (current.length) chunks.push(current);
+  return chunks;
+}
+
+export function chunkCrossCheckBatchInputs(
+  input: BatchInput,
+  ctx: Context,
+  state: NormalizationState,
+  resolution: Resolution,
+  limits: ChunkLimits = {},
+): BatchInput[] {
+  const maxRows = Math.max(1, limits.maxRows ?? MAX_CROSS_CHECK_ROWS);
+  const maxBytes = Math.max(4_096, limits.maxBytes ?? MAX_BATCH_LLM_BYTES);
+  const fullContext = buildCrossCheckInput(input, ctx, state, resolution);
+  if (
+    input.rows.length <= maxRows &&
+    Buffer.byteLength(JSON.stringify(fullContext), "utf8") <= maxBytes
+  ) {
+    return [input];
+  }
+  // Group rows by organizationKey so all rows of the same organization stay together.
+  const groups: Array<{ orgKeys: Set<string>; rows: BatchInput["rows"] }> = [];
+  const byOrg = new Map<string, BatchInput["rows"]>();
+  const ungrouped: BatchInput["rows"] = [];
+  for (const row of input.rows) {
+    if (row.organizationKey) {
+      const list = byOrg.get(row.organizationKey) ?? [];
+      list.push(row);
+      byOrg.set(row.organizationKey, list);
+    } else {
+      ungrouped.push(row);
+    }
+  }
+  for (const [orgKey, rows] of byOrg) {
+    if (rows.length <= maxRows) {
+      groups.push({ orgKeys: new Set([orgKey]), rows });
+    } else {
+      for (let i = 0; i < rows.length; i += maxRows) {
+        groups.push({ orgKeys: new Set([orgKey]), rows: rows.slice(i, i + maxRows) });
+      }
+    }
+  }
+  for (let i = 0; i < ungrouped.length; i += maxRows) {
+    groups.push({ orgKeys: new Set(), rows: ungrouped.slice(i, i + maxRows) });
+  }
+  const unusedOrgs = input.organizations.filter((o) => !byOrg.has(o.key));
+
+  const chunks: BatchInput[] = [];
+  let accRows: BatchInput["rows"] = [];
+  let accOrgKeys = new Set<string>();
+  const makeChunk = (rows: BatchInput["rows"], orgKeys: Set<string>, includeUnused: boolean): BatchInput => ({
+    ...input,
+    rows,
+    organizations: input.organizations.filter(
+      (o) => orgKeys.has(o.key) || (includeUnused && unusedOrgs.some((u) => u.key === o.key)),
+    ),
+  });
+  for (const group of groups) {
+    const candidateRows = [...accRows, ...group.rows];
+    const candidateOrgKeys = new Set([...accOrgKeys, ...group.orgKeys]);
+    const candidateInput = makeChunk(candidateRows, candidateOrgKeys, chunks.length === 0);
+    const candidateBytes = Buffer.byteLength(
+      JSON.stringify(buildCrossCheckInput(candidateInput, ctx, state, resolution)),
+      "utf8",
+    );
+    if (accRows.length > 0 && (candidateRows.length > maxRows || candidateBytes > maxBytes)) {
+      chunks.push(makeChunk(accRows, accOrgKeys, chunks.length === 0));
+      accRows = [...group.rows];
+      accOrgKeys = new Set(group.orgKeys);
+    } else {
+      accRows = candidateRows;
+      accOrgKeys = candidateOrgKeys;
+    }
+  }
+  if (accRows.length || !chunks.length) {
+    chunks.push(makeChunk(accRows, accOrgKeys, chunks.length === 0));
+  }
+  return chunks;
+}
 // 归一化分阶段执行：先用规则缩小范围，再让模型处理少量仍不确定的候选。
 const PERSON_TRIAGE_QUESTION = "人物候选逐个分流，personAssessments必须覆盖每个allowedId一次，给出nameRelation、samePersonPlausibility(low/medium/high)和可解释reason；等级是调查优先级而非统计概率。同读音在日本常见，只是召回线索；同汉字同读音需重点核对身份，不能只凭姓名确认。同读音但汉字差异大且无其他同人线索，可以低可能性排除；只差一个同音字、相近字或可能OCR/导入误录（如吉田悠騎/吉田悠基），需解释具体差异，不能仅凭大众姓氏或匹配字数确认同人。结合所属时间、生日、来源和履历评估，所属不同本身不能排除转校。同名同读音、同校且学年和时间线相容的独立赛事记录可综合支持同人，无需强制生日或注册号；须排除明确矛盾和有竞争力的同名候选，缺少足够证据仍保留unresolved，较晚的赛事也可作线索，不得倒推没有依据的学年。同人证据充分才match；所有候选均可解释排除才distinct；存在中高可能性候选但不足以确认时unresolved，交重型调查。低可能性但仍缺排除依据可unresolved，不必为了确定而联网。不得虚构OCR原图、学年或外部证据。";
 export type NormalizationState = {
@@ -151,42 +284,63 @@ function saveItems(state: NormalizationState, requests: ResearchRequest[], items
   }
 }
 export async function lightBatch(domain: "organization" | "person", state: NormalizationState,
-  resolution: Resolution, ctx: Context, research: Researcher): Promise<NormalizationState> {
+  resolution: Resolution, ctx: Context, research: Researcher, limits?: ChunkLimits): Promise<NormalizationState> {
   // light 阶段只处理当前批次候选，不直接授权 merge/split 等高风险操作。
   const next = clone(state), metrics = resolution.metrics, started = Date.now();
   const requests = Object.values(next.requests).filter(r => r.kind === `${domain}_identity`);
   if (requests.length) {
-    const outcome = await research({ kind: "normalization_light", subjectRef: domain,
-      question: "整组全量 unresolved，一次逐项判断。仅基于证据匹配普通变体/身份；同名或同所属本身不足以确认同人；person match必须引用属于targetId的result/reference/membership独立证据（显式生日一致除外），不能只引用本次source；DNS报名可作为身份依据但不代表出场；不同出生日期不可match；不合并拆分。" + (domain === "person" ? PERSON_TRIAGE_QUESTION : ""),
-      context: { items: itemsFor(requests, ctx) }, allowedIds: [], allowNetwork: false,
-    }, metrics);
-    const items = requireBatch(outcome, requests, ctx, metrics);
-    saveItems(next, requests, items);
-    if (domain === "person") metrics.personIdentityTriage = items.map(i => ({ subjectRef: requests.find(r => keyOf(r) === i.itemKey)!.subjectRef,
+    const chunks = chunkBatchRequests(requests, ctx, limits);
+    const allItems: ReturnType<typeof requireBatch> = [];
+    for (const [chunkIdx, chunk] of chunks.entries()) {
+      const outcome = await research({ kind: "normalization_light",
+        subjectRef: chunks.length > 1 ? `${domain}#${chunkIdx + 1}/${chunks.length}` : domain,
+        question: "整组全量 unresolved，一次逐项判断。仅基于证据匹配普通变体/身份；同名或同所属本身不足以确认同人；person match必须引用属于targetId的result/reference/membership独立证据（显式生日一致除外），不能只引用本次source；DNS报名可作为身份依据但不代表出场；不同出生日期不可match；不合并拆分。" + (domain === "person" ? PERSON_TRIAGE_QUESTION : ""),
+        context: { items: itemsFor(chunk, ctx) }, allowedIds: [], allowNetwork: false,
+      }, metrics);
+      const items = requireBatch(outcome, chunk, ctx, metrics);
+      saveItems(next, chunk, items);
+      allItems.push(...items);
+    }
+    if (domain === "person") metrics.personIdentityTriage = allItems.map(i => ({ subjectRef: requests.find(r => keyOf(r) === i.itemKey)!.subjectRef,
       stage: "person_light_batch", verdict: i.verdict, assessments: i.personAssessments ?? [] }));
-    stage(metrics, `${domain}_light_batch`, requests.length, items.filter(i => i.verdict !== "unresolved").length, started);
+    stage(metrics, `${domain}_light_batch`, requests.length, allItems.filter(i => i.verdict !== "unresolved").length, started);
   } else stage(metrics, `${domain}_light_batch`, 0, 0, started);
   return next;
 }
 export async function crossCheck(input: BatchInput, ctx: Context, state: NormalizationState,
-  resolution: Resolution, research: Researcher): Promise<NormalizationState> {
+  resolution: Resolution, research: Researcher, limits?: ChunkLimits): Promise<NormalizationState> {
   // cross-check 只发现批次内部不一致，结果还要经过 validate 和后续裁决。
   const next = clone(state), started = Date.now();
   next.ruleMatches = clone(resolution.metrics.normalizationRuleMatches ?? []);
   if (!input.rows.length && !input.organizations.length) {
     stage(resolution.metrics, "normalization_cross_check", 0, 0, started); return next;
   }
-  const context = buildCrossCheckInput(input, ctx, state, resolution);
-  next.crossCheckEvidenceRefs = context.catalog.evidence.map(e => e.key);
-  const outcome = await research({ kind: "normalization_cross_check", subjectRef: input.raceSlug,
-    question: "检查全组暂定组织与人物结论的矛盾/循环证据。rows/organizations保留全组来源事实；candidateIds及暂定ID引用共享catalog，items是已有判断摘要，不是独立证据。仅引用catalog.evidence中的key。历史仅为已加载子集，注意截断标记；DNS不是出场，普通赛与NCG不可混淆，学校名称不能自动推出年级或Membership。只提出问题，不作合并拆分。组织问题引用source:组织key，人物列出该组织的来源行key。personKeys只能填写rows[].key（例如1766），绝不能填写provisionalPersonId或candidateIds；每个问题只涉及一个organizationKey，该问题的人物行必须属于该组织，跨组织问题拆开。candidateIds是宽松召回集合，不是已确认映射；gov暂定ID和无候选的新来源档案是正常流程，不能仅凭候选宽泛、无catalog匹配或当前DNS保留独立档案就报身份冲突。没有实质矛盾返回issues空数组。",
-    context, allowedIds: [], allowNetwork: false,
-  }, resolution.metrics);
-  if (!outcome.crossAnswer) {
-    if (!["research_budget_exhausted", "research_not_configured"].includes(outcome.stopReason ?? ""))
-      throw new Error(`Cross-check model failure: ${outcome.stopReason ?? "missing_cross_answer"}`);
-    next.issues = [];
-  } else next.issues = crossAnswerSchema.parse(outcome.crossAnswer).issues;
+  const chunks = chunkCrossCheckBatchInputs(input, ctx, state, resolution, limits);
+  const allRefs = new Set<string>();
+  const seenIssueKeys = new Set<string>();
+  const collectedIssues: NonNullable<ResearchOutcome["crossAnswer"]>["issues"] = [];
+  for (const [chunkIdx, chunkInput] of chunks.entries()) {
+    const context = buildCrossCheckInput(chunkInput, ctx, state, resolution);
+    for (const e of context.catalog.evidence) allRefs.add(e.key);
+    const outcome = await research({ kind: "normalization_cross_check",
+      subjectRef: chunks.length > 1 ? `${input.raceSlug}#${chunkIdx + 1}/${chunks.length}` : input.raceSlug,
+      question: "检查全组暂定组织与人物结论的矛盾/循环证据。rows/organizations保留全组来源事实；candidateIds及暂定ID引用共享catalog，items是已有判断摘要，不是独立证据。仅引用catalog.evidence中的key。历史仅为已加载子集，注意截断标记；DNS不是出场，普通赛与NCG不可混淆，学校名称不能自动推出年级或Membership。只提出问题，不作合并拆分。组织问题引用source:组织key，人物列出该组织的来源行key。personKeys只能填写rows[].key（例如1766），绝不能填写provisionalPersonId或candidateIds；每个问题只涉及一个organizationKey，该问题的人物行必须属于该组织，跨组织问题拆开。candidateIds是宽松召回集合，不是已确认映射；gov暂定ID和无候选的新来源档案是正常流程，不能仅凭候选宽泛、无catalog匹配或当前DNS保留独立档案就报身份冲突。没有实质矛盾返回issues空数组。",
+      context, allowedIds: [], allowNetwork: false,
+    }, resolution.metrics);
+    if (!outcome.crossAnswer) {
+      if (!["research_budget_exhausted", "research_not_configured"].includes(outcome.stopReason ?? ""))
+        throw new Error(`Cross-check model failure: ${outcome.stopReason ?? "missing_cross_answer"}`);
+    } else {
+      for (const issue of crossAnswerSchema.parse(outcome.crossAnswer).issues) {
+        if (!seenIssueKeys.has(issue.issueKey)) {
+          seenIssueKeys.add(issue.issueKey);
+          collectedIssues.push(issue);
+        }
+      }
+    }
+  }
+  next.crossCheckEvidenceRefs = [...allRefs];
+  next.issues = collectedIssues;
   const flagged = new Set(next.issues.filter(i => i.suggestedAction !== "keep").flatMap(i => i.personKeys));
   stage(resolution.metrics, "normalization_cross_check", input.rows.length, input.rows.length - flagged.size, started);
   return next;
@@ -258,7 +412,7 @@ export function validateCrossCheck(input: BatchInput, state: NormalizationState,
   return next;
 }
 export async function adjudicate(input: BatchInput, ctx: Context, state: NormalizationState,
-  resolution: Resolution, research: Researcher): Promise<NormalizationState> {
+  resolution: Resolution, research: Researcher, limits?: ChunkLimits): Promise<NormalizationState> {
   // 组织裁决使用独立组织证据，不能用暂定的人物同一结论反向证明组织相同。
   const next = clone(state), started = Date.now();
   const orgKeys = [...new Set(state.issues.filter(i => i.suggestedAction === "review_organization").map(i => i.organizationKey))];
@@ -273,17 +427,22 @@ export async function adjudicate(input: BatchInput, ctx: Context, state: Normali
       providedEvidence: [{ sourceId: input.sourceId, sourceKey: org.sourceKey ?? key }] };
   });
   if (requests.length) {
-    const outcome = await research({ kind: "organization_adjudication", subjectRef: input.raceSlug,
-      question: "一次组织补充裁决。仅根据组织名称及独立来源确认普通变体；不能使用选手同人判断作为组织相同的证据；不足则unresolved。",
-      context: { items: itemsFor(requests, { ...ctx, memberships: [], historicalResults: [], historicalReferences: [] }) }, allowedIds: [], allowNetwork: false,
-    }, resolution.metrics);
-    const items = requireBatch(outcome, requests, { ...ctx, memberships: [], historicalResults: [], historicalReferences: [] }, resolution.metrics);
-    saveItems(next, requests, items);
-    for (const request of requests) next.requests[keyOf(request)] = request;
-    for (const item of items) {
-      const r = requests.find(r => keyOf(r) === item.itemKey)!;
-      if (item.verdict === "match" && item.targetId && resolution.organizationMap[r.subjectRef] !== item.targetId)
-        next.organizationOverrides[r.subjectRef] = item.targetId;
+    const orgOnlyCtx = { ...ctx, memberships: [], historicalResults: [], historicalReferences: [] };
+    const chunks = chunkBatchRequests(requests, orgOnlyCtx, limits);
+    for (const [chunkIdx, chunk] of chunks.entries()) {
+      const outcome = await research({ kind: "organization_adjudication",
+        subjectRef: chunks.length > 1 ? `${input.raceSlug}#${chunkIdx + 1}/${chunks.length}` : input.raceSlug,
+        question: "一次组织补充裁决。仅根据组织名称及独立来源确认普通变体；不能使用选手同人判断作为组织相同的证据；不足则unresolved。",
+        context: { items: itemsFor(chunk, orgOnlyCtx) }, allowedIds: [], allowNetwork: false,
+      }, resolution.metrics);
+      const items = requireBatch(outcome, chunk, orgOnlyCtx, resolution.metrics);
+      saveItems(next, chunk, items);
+      for (const request of chunk) next.requests[keyOf(request)] = request;
+      for (const item of items) {
+        const r = chunk.find(r => keyOf(r) === item.itemKey)!;
+        if (item.verdict === "match" && item.targetId && resolution.organizationMap[r.subjectRef] !== item.targetId)
+          next.organizationOverrides[r.subjectRef] = item.targetId;
+      }
     }
   }
   next.confirmedOrganizationKeys = [...new Set([...(next.confirmedOrganizationKeys ?? []), ...requests.filter(r =>
@@ -303,12 +462,12 @@ export async function adjudicate(input: BatchInput, ctx: Context, state: Normali
   stage(resolution.metrics, "organization_adjudication", requests.length, changed.length, started);
   return next;
 }
-// One entity per request, before the single bounded person reassessment. No back edge.
+// One entity per request with bounded concurrency, before the single bounded person reassessment. No back edge.
 export async function researchOrganizations(input: BatchInput, ctx: Context, state: NormalizationState,
-  resolution: Resolution, research: Researcher): Promise<NormalizationState> {
+  resolution: Resolution, research: Researcher, concurrency = 2): Promise<NormalizationState> {
   const next = clone(state), started = Date.now();
-  let count = 0, resolved = 0;
-  for (const key of state.pendingOrganizationKeys ?? []) {
+  const keys = state.pendingOrganizationKeys ?? [];
+  const entries = keys.map(key => {
     const org = input.organizations.find(o => o.key === key)!;
     const saved = state.requests[`organization_identity:${key}`];
     const candidates = ctx.organizations.filter(o => saved?.allowedIds.includes(o.id));
@@ -319,9 +478,18 @@ export async function researchOrganizations(input: BatchInput, ctx: Context, sta
         conflicts: state.issues.filter(i => i.organizationKey === key).map(i => ({ issueType: i.issueType, reason: i.reason })) },
       allowedIds: candidates.map(o => o.id),
     };
-    const outcome = await research(request, resolution.metrics); count++;
+    return { key, saved, candidates, request };
+  });
+  const outcomes = await mapWithConcurrency(entries, concurrency, async ({ request }) =>
+    research(request, resolution.metrics),
+  );
+  let count = 0, resolved = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const { key, saved, candidates, request } = entries[i];
+    const outcome = outcomes[i];
+    count++;
     (resolution.metrics.organizationResearch ??= []).push({ subjectRef: key, candidateCount: candidates.length,
-      eligibility: state.issues.some(i => i.organizationKey === key && i.suggestedAction !== "keep") ? "cross_check_conflict" : "unresolved_light",
+      eligibility: state.issues.some(issue => issue.organizationKey === key && issue.suggestedAction !== "keep") ? "cross_check_conflict" : "unresolved_light",
       result: outcome.answer?.verdict ?? outcome.stopReason ?? "missing_answer" });
     if (!outcome.answer && !["research_budget_exhausted", "research_not_configured", "research_scope_too_large", "identity_footprint_too_large", "research_has_no_verified_source_reference"].includes(outcome.stopReason ?? ""))
       throw new Error(`Organization research model failure: ${outcome.stopReason ?? "missing_answer"}`);
@@ -350,25 +518,32 @@ export async function researchOrganizations(input: BatchInput, ctx: Context, sta
   return next;
 }
 export async function reassess(input: BatchInput, ctx: Context, state: NormalizationState,
-  resolution: Resolution, research: Researcher): Promise<NormalizationState> {
+  resolution: Resolution, research: Researcher, limits?: ChunkLimits): Promise<NormalizationState> {
   // 组织归一化可能改变人物关联，因此只重评受影响人物，避免重复处理整批输入。
   const next = clone(state), started = Date.now();
   const requests = Object.values(state.requests).filter(r => r.kind === "person_identity" && state.affectedPersonKeys.includes(r.subjectRef) && !input.rows.some(row => row.key === r.subjectRef && state.pendingOrganizationKeys?.includes(row.organizationKey ?? "")));
   if (requests.length) {
-    const outcome = await research({ kind: "normalization_light", subjectRef: "affected_person_reassessment",
-      question: "组织已由独立证据修正，只重评受影响选手一次；仍不能仅同名同所属确认同人。" + PERSON_TRIAGE_QUESTION,
-      context: { items: itemsFor(requests, ctx), organizationMap: resolution.organizationMap }, allowedIds: [], allowNetwork: false,
-    }, resolution.metrics);
-    const items = requireBatch(outcome, requests, ctx, resolution.metrics);
-    saveItems(next, requests, items);
-    (resolution.metrics.personIdentityTriage ??= []).push(...items.map(i => ({ subjectRef: requests.find(r => keyOf(r) === i.itemKey)!.subjectRef,
+    const chunks = chunkBatchRequests(requests, ctx, limits);
+    const allItems: ReturnType<typeof requireBatch> = [];
+    for (const [chunkIdx, chunk] of chunks.entries()) {
+      const outcome = await research({ kind: "normalization_light",
+        subjectRef: chunks.length > 1 ? `affected_person_reassessment#${chunkIdx + 1}/${chunks.length}` : "affected_person_reassessment",
+        question: "组织已由独立证据修正，只重评受影响选手一次；仍不能仅同名同所属确认同人。" + PERSON_TRIAGE_QUESTION,
+        context: { items: itemsFor(chunk, ctx), organizationMap: resolution.organizationMap }, allowedIds: [], allowNetwork: false,
+      }, resolution.metrics);
+      const items = requireBatch(outcome, chunk, ctx, resolution.metrics);
+      saveItems(next, chunk, items);
+      allItems.push(...items);
+    }
+    (resolution.metrics.personIdentityTriage ??= []).push(...allItems.map(i => ({ subjectRef: requests.find(r => keyOf(r) === i.itemKey)!.subjectRef,
       stage: "affected_person_reassessment", verdict: i.verdict, assessments: i.personAssessments ?? [] })));
-    stage(resolution.metrics, "affected_person_reassessment", requests.length, items.filter(i => i.verdict !== "unresolved").length, started);
+    stage(resolution.metrics, "affected_person_reassessment", requests.length, allItems.filter(i => i.verdict !== "unresolved").length, started);
   } else stage(resolution.metrics, "affected_person_reassessment", 0, 0, started);
   return next;
 }
-export async function deepResearch(state: NormalizationState, resolution: Resolution, research: Researcher): Promise<NormalizationState> {
-  const next = clone(state), started = Date.now(); let count = 0, resolved = 0;
+export async function deepResearch(state: NormalizationState, resolution: Resolution, research: Researcher, concurrency = 2): Promise<NormalizationState> {
+  const next = clone(state), started = Date.now();
+  const eligibleEntries: Array<{ r: ResearchRequest; decision: ResearchOutcome | undefined; request: ResearchRequest }> = [];
   for (const r of Object.values(state.requests)) {
     if (r.kind !== "person_identity" || state.pendingOrganizationKeys?.length &&
         (r.context as { affiliation?: { source?: { key?: string } } }).affiliation?.source?.key &&
@@ -392,10 +567,27 @@ export async function deepResearch(state: NormalizationState, resolution: Resolu
         ? plausible.length ? "plausible_identity" : "low_identity_plausibility" : "legacy_candidate_count",
       candidateIds: plausible.map(a => a.candidateId) });
     if (!eligible) continue;
-    const outcome = await research({ ...r,
-      question: r.question + " 核查轻量层指出的具体同人疑点（包括同音异字、可能OCR/误录）；lightAssessment只是待验证假设，不是独立证据。根据可靠来源确认同人、不同人或仍待确认，不得仅凭姓名相似或轻量等级下结论。",
-      context: { ...r.context as Record<string, unknown>,
-      lightAssessment: { reason: answer?.reason, assessments: decision?.personAssessments ?? [] } }, allowNetwork: true }, resolution.metrics);
+    eligibleEntries.push({
+      r,
+      decision,
+      request: {
+        ...r,
+        question: r.question + " 核查轻量层指出的具体同人疑点（包括同音异字、可能OCR/误录）；lightAssessment只是待验证假设，不是独立证据。根据可靠来源确认同人、不同人或仍待确认，不得仅凭姓名相似或轻量等级下结论。",
+        context: {
+          ...(r.context as Record<string, unknown>),
+          lightAssessment: { reason: answer?.reason, assessments: decision?.personAssessments ?? [] },
+        },
+        allowNetwork: true,
+      },
+    });
+  }
+  const outcomes = await mapWithConcurrency(eligibleEntries, concurrency, async ({ request }) =>
+    research(request, resolution.metrics),
+  );
+  let count = 0, resolved = 0;
+  for (let i = 0; i < eligibleEntries.length; i++) {
+    const { r, decision } = eligibleEntries[i];
+    const outcome = outcomes[i];
     if (!outcome.answer && !["research_budget_exhausted", "research_not_configured", "research_scope_too_large", "identity_footprint_too_large"].includes(outcome.stopReason ?? ""))
       throw new Error(`Deep research model failure: ${outcome.stopReason ?? "missing_answer"}`);
     next.decisions[keyOf(r)] = { ...outcome, ...(decision?.personAssessments ? { personAssessments: decision.personAssessments } : {}) }; count++;
@@ -407,6 +599,15 @@ export async function deepResearch(state: NormalizationState, resolution: Resolu
 
 export function finalizeNormalization(input: BatchInput, state: NormalizationState, resolution: Resolution): Resolution {
   const result = clone(resolution);
+  if (!result.metrics.normalizationStages?.some((s) => s.stage === "normalization_cross_check")) {
+    (result.metrics.normalizationStages ??= []).push({
+      stage: "normalization_cross_check",
+      inputCount: input.rows.length,
+      resolvedCount: input.rows.length,
+      remainingCount: 0,
+      durationMs: 0,
+    });
+  }
   result.metrics.normalizationDnsSkipped = [];
   result.metrics.normalizationSummary = {
     crossCheckIssues: state.issues.length,

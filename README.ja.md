@@ -8,7 +8,7 @@
 
 1. 大会、開催回、Race、Source はメインサイトの業務データベースに事前登録してください。このサービスは大会の枠を作成せず、旧大会取込の書込処理も呼び出しません。
 2. タスクには明示的なバッチを含めます。各バッチに `unitType`（`leg`、`heat`、`group`）、`unitKey`、`sequence`、`raceSlug` とソースデータを指定します。
-3. 説明可能な正規化と確定的な照合はルールで処理します。残った同一性の疑問は、全件一括の軽量正規化を経て、条件と有限リトライを備えた調査に進みます。交差検証で組織と選手の判断の矛盾を確認します。独立した組織情報によって対応関係が変わった場合は、影響を受けた選手だけを一度再評価し、グラフを循環させません。DNS は競技結果の状態（非出場）として保持しつつ、通常行と同じガバナンス経路で処理します。
+3. 説明可能な正規化と確定的な照合はルールで処理します（`unknown` 組織はまず正規化名・別名で既存の公式組織を一意照合して再利用し、一致しない場合のみスナップショットとして保持します）。ルールのみで矛盾のないバッチは `normalization_cross_check` LLM をスキップします。残った同一性の疑問は、全件一括の軽量正規化（大規模バッチの自動分割と、カタカナ↔ラテン文字・漢字1文字誤記の候補召回を含む）を経て、条件・有限リトライ・有界並列度（`GOVERNANCE_RESEARCH_CONCURRENCY`、既定 `2`・最大 `5`）を備えた調査に進みます。交差検証で組織と選手の判断の矛盾を確認します。独立した組織情報によって対応関係が変わった場合は、影響を受けた選手だけを一度再評価し、グラフを循環させません。DNS は競技結果の状態（非出場）として保持しつつ、通常行と同じガバナンス経路で処理します。
 4. 大会タスク内のバッチは順番に実行します。重大な unresolved は根拠とともに保存して通知対象にできますが、確認済みの同一人物として自動確定しません。それ以外の unresolved は、有効な行の処理を妨げません。
 5. `dry_run` は業務テーブルを書き換えず、計画とレポートを作成します。内容を確認した後、新しい `requestKey` で `apply` タスクを登録してください。apply は独立した読み取り・書き込み接続と制御されたトランザクションを使います。
 
@@ -35,10 +35,11 @@ GOVERNANCE_MAIN_REPO=/path/to/tasuki-keifu bash scripts/test-governance-integrat
 
 - `GOVERNANCE_DATABASE_URL`：`governance` スキーマを含むメインサイト DB の runtime 接続。
 - `GOVERNANCE_READ_DATABASE_URL`：読み取り専用接続。apply では別接続が必須です。
-- `GOVERNANCE_PAYLOAD_DIR`：バッチ原文を保存する絶対パス。
+- `GOVERNANCE_PAYLOAD_DIR`：任意。`payloadGzip` が NULL の旧バッチを読み出すフォールバック用ディレクトリ。新規投入バッチの gzip 原文は `governance."GovernanceBatch"."payloadGzip"` に直接保存されます。
 - `GOVERNANCE_WRITE_ENABLED`：サーバーの `.env.governance` で `true` にすると書き込みを有効化し、`false` にすると apply タスクを保留します。dry-run は実行でき、デプロイ時に設定を維持・検証します。
 - `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`GOVERNANCE_RESEARCH_MODEL`：任意の明示的な調査モデル設定。モデルがなくてもルール処理は動作し、調査が必要な重大事項は unresolved のまま残ります。
 - `GOVERNANCE_RESEARCH_TIMEOUT_MS`：1 回あたりの調査リクエストのタイムアウト（バッチ内の論理リクエスト上限は設けず、1 リクエスト最大 3 回試行）。
+- `GOVERNANCE_RESEARCH_CONCURRENCY`：単体 Web 調査の並列上限（既定 `2`、最大 `5`）。
 - `GOVERNANCE_MAIL_ENABLED`、`MAIL_CONFIG`：メール worker の明示的な有効化と SMTP/Resend 設定。
 
 環境変数テンプレートは [`deploy/governance-v2.env.example`](deploy/governance-v2.env.example) にあります。認証情報や本番接続文字列をコミットしないでください。
@@ -52,9 +53,11 @@ node --import tsx src/governance-v2/cli.ts run TASK_UUID
 node --import tsx src/governance-v2/cli.ts status TASK_UUID
 node --import tsx src/governance-v2/cli.ts worker
 node --import tsx src/governance-v2/cli.ts retry TASK_UUID
+node --import tsx src/governance-v2/cli.ts resolve decisions.json           # 既定では dry-run でロールバック検証
+node --import tsx src/governance-v2/cli.ts resolve decisions.json --apply   # GOVERNANCE_WRITE_ENABLED=true が必要
 ```
 
-`adapt` は既存の `RaceImportPayload` を検証済み manifest に変換するだけで、データを書き込みません。まず `dry_run` を実行して計画とレポートを確認します。計画、DB 接続、書き込みスイッチを確認してから `apply` を登録してください。失敗したタスクは原因を確認してから明示的に retry します。先行バッチが失敗すると、後続バッチは停止します。
+`adapt` は既存の `RaceImportPayload` を検証済み manifest に変換するだけで、データを書き込みません。まず `dry_run` を実行して計画とレポートを確認します。計画、DB 接続、書き込みスイッチを確認してから `apply` を登録してください。失敗したタスクは原因を確認してから明示的に retry します。先行バッチが失敗すると、後続バッチは停止します。`resolve` は人手で確定した unresolved の解消判断をトランザクション実行し（`merge_person`、`merge_organization`、`bind_race_result_person`、`bind_race_result_organization`、`resolve_finding`）、重複 `Membership` の自動整理、`AuditLog` 記録、バッチ・タスク集計の更新およびキャッシュ無効化を一括で行います。
 
 メール運用コマンド：
 

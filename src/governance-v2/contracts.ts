@@ -157,14 +157,17 @@ export type OrgInput = z.infer<typeof orgSchema>;
 export type PersonRow = z.infer<typeof rowSchema>;
 export type MembershipHint = z.infer<typeof membershipHintSchema>;
 export type Basis = z.infer<typeof dateBasis>;
-export type Evidence = {
-  sourceId?: string;
-  sourceKey?: string;
-  url?: string;
-  quote?: string;
-  fetchedAt?: string;
-  hash?: string;
-};
+export const evidenceSchema = z
+  .object({
+    sourceId: text.optional(),
+    sourceKey: text.optional(),
+    url: text.optional(),
+    quote: text.optional(),
+    fetchedAt: text.optional(),
+    hash: text.optional(),
+  })
+  .strict();
+export type Evidence = z.infer<typeof evidenceSchema>;
 export type Finding = {
   key: string;
   code: string;

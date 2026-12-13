@@ -6,7 +6,7 @@ import type { Researcher } from "./research.js";
 // Standalone prerequisites only: do not reassess people, run cross-checks, or merge organizations.
 // Source names and historical membership are evidence, never a name-similarity authorization.
 export async function resolveMembershipOrganizations(
-  batchId: string, input: BatchInput, context: Context, existing: Resolution, research: Researcher,
+  batchId: string, input: BatchInput, context: Context, existing: Resolution, research: Researcher, concurrency = 2,
 ): Promise<Resolution> {
   const needed = new Set(input.rows.filter(row => existing.personMap[row.key]).flatMap(row => [
     ...row.memberships.map(hint => hint.organizationKey), ...(row.organizationKey ? [row.organizationKey] : []),
@@ -27,7 +27,7 @@ export async function resolveMembershipOrganizations(
     const verdict = state.decisions[`organization_identity:${request.subjectRef}`]?.answer?.verdict;
     return verdict !== "match" && verdict !== "distinct";
   }).map(request => request.subjectRef);
-  state = await researchOrganizations(scopedInput, orgContext, state, projected, research);
+  state = await researchOrganizations(scopedInput, orgContext, state, projected, research, concurrency);
   projected = await project();
 
   const rejected = new Set<string>();

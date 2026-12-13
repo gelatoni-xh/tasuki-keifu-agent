@@ -4,6 +4,8 @@ import { Pool, types, type PoolClient } from "pg";
 import {
   basis,
   fingerprint,
+  hasForeignNameScript,
+  isPersonRecallMatch,
   KANJI_VARIANT_FROM,
   KANJI_VARIANT_TO,
   normalizeName,
@@ -57,6 +59,7 @@ export type Batch = {
   rawPayloadRef: string;
   payloadHash: string;
   sequence: number;
+  hasPayloadGzip?: boolean;
 };
 export const iso = (v: unknown): string | undefined =>
   v == null ? undefined : new Date(v as string).toISOString();
@@ -149,7 +152,7 @@ export class GovernanceDB {
       if (ins.rowCount)
         for (const [i, b] of manifest.batches.entries()) {
           await c.query(
-            'INSERT INTO governance."GovernanceBatch" (id,"eventTaskId","unitType","unitKey",sequence,"rawPayloadRef","payloadHash","payloadBytes","recordCount") VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+            'INSERT INTO governance."GovernanceBatch" (id,"eventTaskId","unitType","unitKey",sequence,"rawPayloadRef","payloadHash","payloadBytes","payloadGzip","recordCount") VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',
             [
               randomUUID(),
               task.id,
@@ -159,6 +162,7 @@ export class GovernanceDB {
               refs[i].ref,
               refs[i].hash,
               refs[i].bytes,
+              refs[i].gzip ?? null,
               b.rows.length,
             ],
           );
@@ -195,10 +199,19 @@ export class GovernanceDB {
   async batches(taskId: string): Promise<Batch[]> {
     return (
       await this.pool.query(
-        'SELECT * FROM governance."GovernanceBatch" WHERE "eventTaskId"=$1 ORDER BY sequence',
+        'SELECT id,"eventTaskId","unitType","unitKey",sequence,"rawPayloadRef","payloadHash","payloadBytes","recordCount",status,summary,"createdAt","updatedAt","completedAt",("payloadGzip" IS NOT NULL) AS "hasPayloadGzip" FROM governance."GovernanceBatch" WHERE "eventTaskId"=$1 ORDER BY sequence',
         [taskId],
       )
     ).rows;
+  }
+  async batchPayloadGzip(batchId: string): Promise<Buffer | null> {
+    const row = (
+      await this.pool.query(
+        'SELECT "payloadGzip" FROM governance."GovernanceBatch" WHERE id=$1',
+        [batchId],
+      )
+    ).rows[0];
+    return row?.payloadGzip ?? null;
   }
   async attempt(task: Task, batch: Batch, fresh = false) {
     // 普通重试复用 graph thread；stale plan 等需要重新规划时才创建新 attempt。
@@ -362,28 +375,72 @@ export class GovernanceDB {
           [r.name, r.kana, r.roman].filter((n): n is string => !!n),
         )
         .map(normalizeSearchName);
+      const kanjiNames = input.rows
+        .map((r) => normalizeSearchName(r.name))
+        .filter((n) => /^[\p{Script=Han}々ヶ]+$/u.test(n) && [...n].length >= 3);
+      const kanjiPrefixes = [...new Set(kanjiNames.map((n) => [...n].slice(0, 2).join("")))];
+      const kanjiSuffixes = [...new Set(kanjiNames.map((n) => [...n].slice(-2).join("")))];
+      const hasForeignRow = input.rows.some((r) =>
+        [r.name, r.kana, r.roman].some((v) => !!v && hasForeignNameScript(v) && !/[\p{Script=Han}]/u.test(v)),
+      );
       const peopleRows = (
         await c.query(
           `SELECT p.*, COALESCE((SELECT array_agg(n.value) FROM public."NameVariant" n WHERE n."personId"=p.id),'{}') AS aliases FROM public."Person" p
         WHERE ${sqlNormName('p."displayNameJa"')}=ANY($1::text[])
-        OR ${sqlNormName('COALESCE(p."displayNameKana",\'\')')}=ANY($1::text[]) OR ${sqlNormName('COALESCE(p."displayNameRoman",\'\')')}=ANY($1::text[]) OR p.id=ANY($2::text[]) OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."personId"=p.id AND ${sqlNormName("n.value")}=ANY($1::text[]))`,
+        OR ${sqlNormName('COALESCE(p."displayNameKana",\'\')')}=ANY($1::text[]) OR ${sqlNormName('COALESCE(p."displayNameRoman",\'\')')}=ANY($1::text[]) OR ${sqlNormName('COALESCE(p."displayNameEn",\'\')')}=ANY($1::text[])
+        OR p.id=ANY($2::text[])
+        OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."personId"=p.id AND ${sqlNormName("n.value")}=ANY($1::text[]))
+        OR (cardinality($5::text[])>0 AND char_length(${sqlNormName('p."displayNameJa"')})>=3 AND (LEFT(${sqlNormName('p."displayNameJa"')},2)=ANY($5::text[]) OR RIGHT(${sqlNormName('p."displayNameJa"')},2)=ANY($6::text[])))`,
           [
             names,
             sourceMappings.map((m) => m.personId).filter(Boolean),
             KANJI_VARIANT_FROM,
             KANJI_VARIANT_TO,
+            kanjiPrefixes,
+            kanjiSuffixes,
           ],
         )
       ).rows;
-      const people: Person[] = peopleRows.map((p) => ({
-        ...p,
-        aliases: [
-          ...p.aliases,
-          ...[p.displayNameKana, p.displayNameRoman].filter(Boolean),
-        ],
-        updatedAt: iso(p.updatedAt),
-        birthDate: date(p.birthDate),
-      }));
+      if (hasForeignRow) {
+        const existingIds = new Set(peopleRows.map((p) => p.id));
+        const foreignRows = (
+          await c.query(
+            `SELECT p.*, COALESCE((SELECT array_agg(n.value) FROM public."NameVariant" n WHERE n."personId"=p.id),'{}') AS aliases
+             FROM public."Person" p
+             WHERE p."displayNameJa" ~ '[A-Za-zァ-ヶー]'
+                OR COALESCE(p."displayNameEn",'') <> ''
+                OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."personId"=p.id AND n.value ~ '[A-Za-zァ-ヶー]')
+             ORDER BY p."updatedAt" DESC
+             LIMIT 500`,
+          )
+        ).rows;
+        for (const row of foreignRows) {
+          if (!existingIds.has(row.id)) {
+            peopleRows.push(row);
+            existingIds.add(row.id);
+          }
+        }
+      }
+      const mappedPersonIds = new Set(
+        sourceMappings
+          .map((m) => m.personId)
+          .filter((id): id is string => !!id),
+      );
+      const people: Person[] = peopleRows
+        .map((p) => ({
+          ...p,
+          aliases: [
+            ...p.aliases,
+            ...[p.displayNameKana, p.displayNameRoman, p.displayNameEn].filter(Boolean),
+          ],
+          updatedAt: iso(p.updatedAt),
+          birthDate: date(p.birthDate),
+        }))
+        .filter(
+          (p) =>
+            mappedPersonIds.has(p.id) ||
+            input.rows.some((r) => isPersonRecallMatch(r, p)),
+        );
       // Only explicitly recorded association evidence can date the existing value.
       // A profile update, source access time, or unrelated race result is not evidence.
       const associationRefs = (await c.query(`SELECT "personId","sourceId",metadata->'registeredAssociation' AS evidence

@@ -6,8 +6,9 @@ import { positiveInteger, nonNegative } from "./config.js";
 import { readFile } from "node:fs/promises";
 import { PostgresSaver } from "@langchain/langgraph-checkpoint-postgres";
 import { GovernanceDB, createGovernancePool } from "./database.js";
-import { DirectoryPayloadStore } from "./storage.js";
+import { DirectoryPayloadStore, InlinePayloadStore } from "./storage.js";
 import { EventRunner } from "./runner.js";
+import { executeResolutionFile } from "./resolver.js";
 import { createGovernanceTracer, disableAutomaticGraphTracing } from "./tracing.js";
 import {
   createMailTransport,
@@ -146,12 +147,21 @@ async function main() {
       }
       return;
     }
+    if (command === "resolve") {
+      if (!arg) throw new Error("resolve requires a decisions JSON file");
+      const apply = process.argv.slice(4).includes("--apply");
+      const raw = JSON.parse(await readFile(arg, "utf8"));
+      const summary = await executeResolutionFile(db, raw, {
+        apply,
+        writeEnabled: process.env.GOVERNANCE_WRITE_ENABLED === "true",
+      });
+      console.log(JSON.stringify(summary, null, 2));
+      return;
+    }
     const directory = process.env.GOVERNANCE_PAYLOAD_DIR;
-    if (!directory)
-      throw new Error(
-        "GOVERNANCE_PAYLOAD_DIR must name a persistent absolute directory",
-      );
-    const store = new DirectoryPayloadStore(directory);
+    const store = directory
+      ? new DirectoryPayloadStore(directory)
+      : new InlinePayloadStore();
     if (command === "submit") {
       if (!arg) throw new Error("submit requires manifest file");
       console.log(
@@ -177,10 +187,16 @@ async function main() {
         25000,
         600000,
       );
+      const researchConcurrency = positiveInteger(
+        process.env.GOVERNANCE_RESEARCH_CONCURRENCY,
+        2,
+        5,
+      );
       if (command === "worker")
         console.info(JSON.stringify({
           event: "governance_worker_config",
           researchTimeoutMs,
+          researchConcurrency,
           logicalRequestBudget: "unlimited",
           maxResearchAttempts: 3,
         }));
@@ -189,6 +205,7 @@ async function main() {
       const runner = new EventRunner(db, store, saver, {
         tracer,
         writeEnabled: process.env.GOVERNANCE_WRITE_ENABLED === "true",
+        researchConcurrency,
         research: {
           apiKey: process.env.OPENAI_API_KEY,
           baseUrl: process.env.OPENAI_BASE_URL,
@@ -227,7 +244,7 @@ async function main() {
       return;
     }
     throw new Error(
-      "Usage: tsx src/governance-v2/cli.ts health | setup-checkpoints | cleanup-checkpoints | adapt <eventspec.json> | submit <manifest.json> | run [task-id] | work-once | worker | status <id> | retry <id> | deliver | mail-worker",
+      "Usage: tsx src/governance-v2/cli.ts health | setup-checkpoints | cleanup-checkpoints | adapt <eventspec.json> | submit <manifest.json> | run [task-id] | work-once | worker | status <id> | retry <id> | resolve <decisions.json> [--apply] | deliver | mail-worker",
     );
   } finally {
     if (readPool !== pool) await readPool.end();

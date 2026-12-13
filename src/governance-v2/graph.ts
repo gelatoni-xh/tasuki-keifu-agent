@@ -27,7 +27,8 @@ import {
 } from "./agents.js";
 import { isMembershipOrganizationType } from "./rules.js";
 import { initialNormalization, projectNormalization, lightBatch, crossCheck,
-  validateCrossCheck, finalizeNormalization, adjudicate, researchOrganizations, reassess, deepResearch, type NormalizationState } from "./normalization.js";
+  validateCrossCheck, finalizeNormalization, adjudicate, researchOrganizations, reassess, deepResearch,
+  shouldSkipNormalizationCrossCheck, type NormalizationState } from "./normalization.js";
 import type { Researcher } from "./research.js";
 
 const State = Annotation.Root({
@@ -58,12 +59,21 @@ export const graphNodeNames = [
   "compare_person_facts", "collect_person_fact_conflicts", "validate_person_fact_decisions",
   "aggregate_governance_result",
 ] as const;
+export function route_cross_check(
+  s: BatchGraphState,
+): "normalization_cross_check" | "finalize_normalization" {
+  return shouldSkipNormalizationCrossCheck(s.input, s.normalization, s.resolution)
+    ? "finalize_normalization"
+    : "normalization_cross_check";
+}
 export function route_membership_agent(
   s: BatchGraphState,
 ): "govern_membership" | "verify_person_facts" | "aggregate_governance_result" {
   return s.input.rows.some((r) => r.memberships.length ||
     (r.organizationKey && isMembershipOrganizationType(
-      s.input.organizations.find(o => o.key === r.organizationKey)?.type,
+      (s.resolution.organizationMap[r.organizationKey]
+        ? s.context.organizations.find(c => c.id === s.resolution.organizationMap[r.organizationKey!])?.type
+        : undefined) ?? s.input.organizations.find(o => o.key === r.organizationKey)?.type,
     ))) ||
     s.context.memberships.some((m) =>
       Object.values(s.resolution.personMap).includes(m.personId),
@@ -90,14 +100,16 @@ function wrapNode(deps: { onNode?: (name: string) => Promise<void>; failAfter?: 
 export function buildMembershipGraph(deps: {
   resolveOrganizations?: boolean;
   research: Researcher;
+  researchConcurrency?: number;
   checkpointer?: BaseCheckpointSaver;
   onNode?: (name: string) => Promise<void>;
   failAfter?: string;
 }) {
   const node = wrapNode(deps);
+  const concurrency = deps.researchConcurrency ?? 2;
   return new StateGraph(State)
     .addNode("resolve_membership_organizations", node("resolve_membership_organizations", async s => ({
-      resolution: await resolveMembershipOrganizations(s.batchId, s.input, s.context, s.resolution, deps.research),
+      resolution: await resolveMembershipOrganizations(s.batchId, s.input, s.context, s.resolution, deps.research, concurrency),
     })))
     .addNode("prepare_membership_context", node("prepare_membership_context", s => ({
       membershipWork: prepareMembershipContext(s.input, s.context, s.resolution),
@@ -115,7 +127,7 @@ export function buildMembershipGraph(deps: {
       membershipWork: collectMembershipConflicts(s.membershipWork),
     })))
     .addNode("membership_deep_research", node("membership_deep_research", async s => ({
-      membershipWork: await researchMembershipConflicts(s.input, s.context, s.resolution, s.membershipWork, deps.research),
+      membershipWork: await researchMembershipConflicts(s.input, s.context, s.resolution, s.membershipWork, deps.research, concurrency),
     })))
     .addNode("validate_membership_decisions", node("validate_membership_decisions", s => ({
       membershipWork: validateMembershipDecisions(s.membershipWork),
@@ -139,13 +151,15 @@ export function buildMembershipGraph(deps: {
 export function buildBatchGraph(deps: {
   loadContext: () => Promise<Context>;
   research: Researcher;
+  researchConcurrency?: number;
   checkpointer?: BaseCheckpointSaver;
   onNode?: (name: string) => Promise<void>;
   failAfter?: string;
 }) {
   // 统一包装节点，保证进度记录和测试中断都发生在同一入口。
   const node = wrapNode(deps);
-  const membershipGraph = buildMembershipGraph({ ...deps, checkpointer: undefined });
+  const concurrency = deps.researchConcurrency ?? 2;
+  const membershipGraph = buildMembershipGraph({ ...deps, researchConcurrency: concurrency, checkpointer: undefined });
   const factsGraph = buildPersonFactsGraph(deps);
   // 个人事实图保持轻量：规则先筛选 PB/事实候选，冲突研究节点后续只接收
   // 明确的事实冲突，不复制归一化图的多层实体研究。
@@ -202,7 +216,7 @@ export function buildBatchGraph(deps: {
     }))
     .addNode("organization_network_research", node("organization_network_research", async s => {
       const metrics = structuredClone(s.resolution.metrics), base = { ...s.resolution, metrics };
-      const normalization = await researchOrganizations(s.input, s.context, s.normalization, base, deps.research);
+      const normalization = await researchOrganizations(s.input, s.context, s.normalization, base, deps.research, concurrency);
       return { normalization, resolution: await projectNormalization(s.batchId, s.input, s.context, normalization, metrics, true) };
     }))
     .addNode("affected_person_reassessment", node("affected_person_reassessment", async s => {
@@ -212,7 +226,7 @@ export function buildBatchGraph(deps: {
     }))
     .addNode("normalization_deep_research", node("normalization_deep_research", async s => {
       const metrics = structuredClone(s.resolution.metrics), base = { ...s.resolution, metrics };
-      const normalization = await deepResearch(s.normalization, base, deps.research);
+      const normalization = await deepResearch(s.normalization, base, deps.research, concurrency);
       return { normalization, resolution: await projectNormalization(s.batchId, s.input, s.context, normalization, metrics, true) };
     }))
     .addNode("finalize_normalization", node("finalize_normalization", s => ({ resolution: finalizeNormalization(s.input, s.normalization, s.resolution) })))
@@ -238,7 +252,10 @@ export function buildBatchGraph(deps: {
     .addEdge("organization_light_batch", "person_rules")
     .addEdge("person_rules", "person_light_batch")
     .addEdge("person_light_batch", "prepare_cross_check")
-    .addEdge("prepare_cross_check", "normalization_cross_check")
+    .addConditionalEdges("prepare_cross_check", route_cross_check, [
+      "normalization_cross_check",
+      "finalize_normalization",
+    ])
     .addEdge("normalization_cross_check", "validate_cross_check")
     .addEdge("validate_cross_check", "organization_adjudication")
     .addEdge("organization_adjudication", "organization_network_research")

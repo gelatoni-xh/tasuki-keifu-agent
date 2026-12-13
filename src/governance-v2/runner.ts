@@ -35,6 +35,7 @@ export type RunnerOptions = {
   outputCostPerMillionUsd?: number;
   tracer?: GovernanceTracer;
   codeCommitSha?: string;
+  researchConcurrency?: number;
 };
 function resolveCodeCommitSha(override?: string): string | null {
   const value = (override ?? process.env.GOVERNANCE_GIT_SHA ?? "").trim();
@@ -163,7 +164,8 @@ export class EventRunner {
         [batch.id],
       ),
     );
-    const input = await this.store.get(batch.rawPayloadRef, batch.payloadHash);
+    const payloadGzip = await this.db.batchPayloadGzip(batch.id);
+    const input = await this.store.get(batch.rawPayloadRef, batch.payloadHash, payloadGzip);
     let fresh = false;
     for (let n = 0; n < (this.options.maxAttempts ?? 3); n++) {
       const attempt = await this.db.attempt(task, batch, fresh);
@@ -198,6 +200,7 @@ export class EventRunner {
       const graphDeps = {
         loadContext: () => this.db.loadContext(task, input),
         research,
+        researchConcurrency: this.options.researchConcurrency ?? 2,
         checkpointer: this.saver,
         failAfter: this.options.failAfterNode,
         onNode: async (name: string) => {

@@ -11,7 +11,8 @@ import {
   LeaseLostError,
   createGovernancePool,
 } from "../database.js";
-import { DirectoryPayloadStore } from "../storage.js";
+import { DirectoryPayloadStore, InlinePayloadStore } from "../storage.js";
+import { executeResolutionFile } from "../resolver.js";
 import { EventRunner } from "../runner.js";
 import { buildBatchGraph } from "../graph.js";
 import type { Researcher } from "../research.js";
@@ -379,7 +380,15 @@ test("payload tampering is detected before governance", async () => {
     path.join(directory, batch.rawPayloadRef),
     Buffer.from("tampered"),
   );
+  // Corrupt DB payloadGzip as well as legacy disk fallback so both storage paths reject tampering.
+  await pool.query(
+    'UPDATE governance."GovernanceBatch" SET "payloadGzip"=$2 WHERE id=$1',
+    [batch.id, Buffer.from("tampered")],
+  );
   await assert.rejects(store.get(batch.rawPayloadRef, batch.payloadHash));
+  await assert.rejects(
+    store.get(batch.rawPayloadRef, batch.payloadHash, Buffer.from("tampered")),
+  );
   await assert.rejects(
     new EventRunner(db, store, saver, {
       writeEnabled: true,
@@ -700,6 +709,9 @@ test("model journal survives a crash before lightweight checkpoint commit withou
 });
 
 test("exhausted LLM retries stay journaled across task recovery and retain separate retry metrics", async () => {
+  // Two competing candidates ensure the batch legitimately invokes LLM normalization (clean rule-only batches skip cross-check).
+  await pool.query(`INSERT INTO public."Person" (id,slug,"displayNameJa","updatedAt") VALUES('p2','other-athlete','試験太郎',now());
+    DELETE FROM public."SourceReference";`);
   const original = globalThis.fetch;
   let calls = 0;
   globalThis.fetch = async () => { calls++; return new Response("temporary failure", { status: 503 }); };
@@ -945,4 +957,263 @@ test("failed tasks persist summary and codeCommitSha; apply skips observation so
   assert.equal(report?.plannedRows, 2);
   assert.equal((await pool.query('SELECT count(*)::int n FROM public."RaceResult"')).rows[0].n, 1);
   assert.equal((await pool.query('SELECT count(*)::int n FROM public."Person" WHERE id LIKE \'gov_%\'')).rows[0].n, 0);
+});
+
+test("#22 InlinePayloadStore stores payloadGzip in DB without filesystem dir and DirectoryPayloadStore falls back for legacy null rows", async () => {
+  const inlineStore = new InlinePayloadStore();
+  const input = manifestSchema.parse(manifest("inline-gzip-db-only"));
+  input.batches = input.batches.slice(0, 1);
+  const id = await db.submit(input, inlineStore);
+  const batchRow = (
+    await pool.query(
+      'SELECT id,("payloadGzip" IS NOT NULL) AS "hasGzip",octet_length("payloadGzip") AS len FROM governance."GovernanceBatch" WHERE "eventTaskId"=$1',
+      [id],
+    )
+  ).rows[0];
+  assert.equal(batchRow.hasGzip, true);
+  assert.ok(batchRow.len > 0);
+  const report = await new EventRunner(db, inlineStore, saver, {
+    writeEnabled: true,
+    researcher: noResearch,
+  }).run(id);
+  assert.equal(report?.status, "completed");
+  assert.equal(report?.importedRows, 1);
+
+  // Legacy row with payloadGzip = NULL falls back to DirectoryPayloadStore disk file.
+  const legacyInput = manifestSchema.parse(manifest("legacy-null-gzip-fallback"));
+  legacyInput.batches = legacyInput.batches.slice(0, 1);
+  const legacyId = await db.submit(legacyInput, store);
+  await pool.query(
+    'UPDATE governance."GovernanceBatch" SET "payloadGzip"=NULL WHERE "eventTaskId"=$1',
+    [legacyId],
+  );
+  const legacyReport = await new EventRunner(db, store, saver, {
+    writeEnabled: true,
+    researcher: noResearch,
+  }).run(legacyId);
+  assert.equal(legacyReport?.status, "completed");
+});
+
+test("#18 executeResolutionFile dry-run rolls back; --apply merges orgs/people, deduplicates memberships, binds results, resolves findings and refreshes summaries", async () => {
+  await pool.query(`INSERT INTO public."Organization" (id,slug,"nameJa",type,"updatedAt") VALUES
+      ('u-dup','test-university-dup','試験大','university',now());
+    INSERT INTO public."Person" (id,slug,"displayNameJa","displayNameJaSearch","updatedAt") VALUES
+      ('p-dup','test-athlete-dup','試験太郎','試験太郎',now()),
+      ('p-resolved','resolved-athlete','確定選手','確定選手',now());
+    INSERT INTO public."Membership" (id,"personId","organizationId",type,"updatedAt") VALUES
+      ('m-canon','p','u','enrolled',now()),
+      ('m-dup-org','p','u-dup','enrolled',now()),
+      ('m-dup-person','p-dup','u','enrolled',now());
+    INSERT INTO public."RaceResult" (id,"personId","raceId","organizationId","organizationNameSnapshot",mark,"sourceId","updatedAt") VALUES
+      ('rr-snap','p-resolved','r2',NULL,'仮所属大学','29:15.00','s',now());`);
+
+  // Create a completed_with_unresolved task/batch with 2 unresolved findings to verify refresh.
+  const input = manifestSchema.parse(manifest("resolve-cli-target"));
+  input.batches = input.batches.slice(0, 1);
+  input.batches[0].rows = [
+    { key: "ambig", name: "試験太郎", organizationKey: "u", mark: "28:20.00", rank: 1, memberships: [], pbs: [] },
+  ];
+  await pool.query('DELETE FROM public."SourceReference"');
+  const taskId = await db.submit(input, new InlinePayloadStore());
+  const initialReport = await new EventRunner(db, new InlinePayloadStore(), saver, {
+    writeEnabled: true,
+    researcher: stagedFixture(async () => ({
+      answer: { verdict: "unresolved", targetId: null, duplicateIds: [], reason: "同名待人工确认", evidence: [], corrections: [], split: null },
+      evidence: [],
+    })),
+  }).run(taskId);
+  assert.equal(initialReport?.status, "completed_with_unresolved");
+
+  const findingRows = (
+    await pool.query(
+      `SELECT f.id,f."batchId",f."findingKey",f."subjectRef" FROM governance."GovernanceFinding" f
+       JOIN governance."GovernanceBatch" b ON b.id=f."batchId"
+       WHERE b."eventTaskId"=$1 AND f."resolutionStatus"='unresolved'`,
+      [taskId],
+    )
+  ).rows;
+  assert.ok(findingRows.length >= 1);
+  const orgFindingIds = findingRows
+    .filter((f) => f.subjectRef === "u" || String(f.findingKey).startsWith("org:"))
+    .map((f) => f.id as string);
+  const personFindingIds = findingRows
+    .filter((f) => !orgFindingIds.includes(f.id as string))
+    .map((f) => f.id as string);
+  const allFindingIds = findingRows.map((f) => f.id as string);
+  const batchId = findingRows[0].batchId as string;
+
+  const decisionsPayload = {
+    version: "governance-resolution/1",
+    actorId: "operator-wave3",
+    reasonNote: "Wave 3 manual resolution replay",
+    decisions: [
+      {
+        kind: "merge_organization",
+        canonicalId: "u",
+        duplicateId: "u-dup",
+        reason: "同一大学简称合并",
+        evidence: [{ url: "https://example.org/org", quote: "試験大=試験大学" }],
+        findingIds: orgFindingIds,
+      },
+      {
+        kind: "merge_person",
+        canonicalId: "p",
+        duplicateId: "p-dup",
+        reason: "确认同一选手",
+        evidence: [{ url: "https://example.org/person", quote: "同一人" }],
+        profilePatch: { displayNameEn: "Taro Shiken", hometown: "東京都" },
+      },
+      {
+        kind: "bind_race_result_person",
+        personId: "p",
+        raceId: "r1",
+        sourceId: "s",
+        organizationId: "u",
+        row: { key: "ambig", mark: "28:20.00", rank: 1 },
+        sourceMappingKey: "manual:ambig",
+        reason: "人工确认身份并补录成绩",
+        evidence: [{ url: "https://example.org/result", quote: "1位 試験太郎" }],
+        findingIds: personFindingIds,
+      },
+      {
+        kind: "bind_race_result_organization",
+        raceResultIds: ["rr-snap"],
+        organizationId: "u",
+        clearSnapshot: true,
+        addNameVariant: "仮所属大学",
+        reason: "绑定正式所属组织",
+      },
+    ],
+  };
+
+  // Dry-run must validate and roll back cleanly without mutating DB.
+  const drySummary = await executeResolutionFile(db, decisionsPayload, {
+    apply: false,
+    writeEnabled: false,
+  });
+  assert.equal(drySummary.mode, "dry_run");
+  assert.equal(drySummary.decisionsProcessed, 4);
+  assert.equal(drySummary.resolvedFindingCount, allFindingIds.length);
+  assert.equal((await pool.query("SELECT count(*)::int n FROM public.\"Organization\" WHERE id='u-dup'")).rows[0].n, 1);
+  assert.equal((await pool.query("SELECT count(*)::int n FROM public.\"Person\" WHERE id='p-dup'")).rows[0].n, 1);
+  assert.equal((await pool.query('SELECT count(*)::int n FROM governance."GovernanceFinding" WHERE id=ANY($1::uuid[]) AND "resolutionStatus"=\'unresolved\'', [allFindingIds])).rows[0].n, allFindingIds.length);
+
+  // --apply requires GOVERNANCE_WRITE_ENABLED=true.
+  await assert.rejects(
+    () => executeResolutionFile(db, decisionsPayload, { apply: true, writeEnabled: false }),
+    /GOVERNANCE_WRITE_ENABLED=true/,
+  );
+
+  // --apply commits all operations atomically.
+  const applySummary = await executeResolutionFile(db, decisionsPayload, {
+    apply: true,
+    writeEnabled: true,
+  });
+  assert.equal(applySummary.mode, "apply");
+  assert.equal(applySummary.resolvedFindingCount, allFindingIds.length);
+  assert.deepEqual(applySummary.refreshedBatchIds, [batchId]);
+  assert.deepEqual(applySummary.refreshedTaskIds, [taskId]);
+  assert.deepEqual(applySummary.cacheScopesInvalidated.sort(), ["competition-detail", "player-detail"]);
+
+  // Duplicate org & person deleted; memberships automatically deduplicated down to 1 exact row!
+  assert.equal((await pool.query("SELECT count(*)::int n FROM public.\"Organization\" WHERE id='u-dup'")).rows[0].n, 0);
+  assert.equal((await pool.query("SELECT count(*)::int n FROM public.\"Person\" WHERE id='p-dup'")).rows[0].n, 0);
+  assert.equal(
+    (await pool.query('SELECT count(*)::int n FROM public."Membership" WHERE "personId"=\'p\' AND "organizationId"=\'u\'')).rows[0].n,
+    1,
+    "exact duplicate memberships from both org merge and person merge must be deduplicated",
+  );
+  const patchedPerson = (await pool.query('SELECT "displayNameEn",hometown FROM public."Person" WHERE id=\'p\'')).rows[0];
+  assert.equal(patchedPerson.displayNameEn, "Taro Shiken");
+  assert.equal(patchedPerson.hometown, "東京都");
+
+  // RaceResult created for previously unresolved row, and snapshot RaceResult bound to formal org.
+  assert.equal((await pool.query('SELECT count(*)::int n FROM public."RaceResult" WHERE "raceId"=\'r1\' AND "personId"=\'p\'')).rows[0].n, 1);
+  const boundSnap = (await pool.query('SELECT "organizationId","organizationNameSnapshot" FROM public."RaceResult" WHERE id=\'rr-snap\'')).rows[0];
+  assert.equal(boundSnap.organizationId, "u");
+  assert.equal(boundSnap.organizationNameSnapshot, null);
+
+  // Findings resolved + GovernanceBatch and EventImportTask status/summary refreshed to completed!
+  assert.equal((await pool.query('SELECT count(*)::int n FROM governance."GovernanceFinding" WHERE id=ANY($1::uuid[]) AND "resolutionStatus"=\'resolved\'', [allFindingIds])).rows[0].n, allFindingIds.length);
+  const updatedBatch = (await pool.query('SELECT status,summary FROM governance."GovernanceBatch" WHERE id=$1', [batchId])).rows[0];
+  assert.equal(updatedBatch.status, "completed");
+  assert.equal(updatedBatch.summary.unresolved, 0);
+  const updatedTask = (await pool.query('SELECT status,summary FROM governance."EventImportTask" WHERE id=$1', [taskId])).rows[0];
+  assert.equal(updatedTask.status, "completed");
+  assert.equal(updatedTask.summary.unresolved, 0);
+  assert.ok((await pool.query('SELECT count(*)::int n FROM public."CacheInvalidation"')).rows[0].n >= 2);
+});
+
+test("#20 and #23 SQL loadContext recalls foreign Katakana↔Latin and single-char kanji typos while unknown org matches formal DB org", async () => {
+  await pool.query(`INSERT INTO public."Person"(id,slug,"displayNameJa","displayNameJaSearch","updatedAt") VALUES
+      ('p-mutiso','mutiso','アレクサンダー・ムティソ','アレクサンダームティソ',now()),
+      ('p-yoshida','yoshida','吉田悠基','吉田悠基',now()),
+      ('p-sato-ken','sato-ken','佐藤健','佐藤健',now());`);
+  const input = manifestSchema.parse(manifest("wave3-sql-recall"));
+  input.batches = input.batches.slice(0, 1);
+  input.batches[0].organizations = [
+    { key: "u_unknown", name: "試験大学", type: "unknown" },
+    { key: "u_snap", name: "地域市民ランナーズ", type: "unknown" },
+  ];
+  input.batches[0].rows = [
+    { key: "r_foreign", name: "Alexander MUTISO", organizationKey: "u_unknown", mark: "27:30.00", memberships: [], pbs: [] },
+    { key: "r_typo", name: "吉田悠騎", organizationKey: "u_unknown", mark: "28:30.00", memberships: [], pbs: [] },
+    { key: "r_sato", name: "佐藤翔", organizationKey: "u_snap", mark: "29:30.00", memberships: [], pbs: [] },
+  ];
+  const ctxLoaded = await db.loadContext(
+    {
+      id: "t-recall",
+      mode: "apply",
+      status: "running",
+      inputManifest: { version: "event-governance/1", eventEditionId: "e" },
+      leaseToken: "l",
+      manifestHash: "h",
+    },
+    input.batches[0],
+  );
+  assert.ok(ctxLoaded.people.some((p) => p.id === "p-mutiso"), "foreign-script person must be recalled via SQL");
+  assert.ok(ctxLoaded.people.some((p) => p.id === "p-yoshida"), "4-char 1-kanji typo must be recalled via SQL");
+  assert.equal(ctxLoaded.people.some((p) => p.id === "p-sato-ken"), false, "3-char equal-length same-surname must not be false-recalled");
+  assert.ok(ctxLoaded.organizations.some((o) => o.id === "u"), "existing formal university must be loaded for unknown org lookup");
+
+  // Run full batch end-to-end with InlinePayloadStore where researcher confirms distinct for foreign/typo;
+  // verify u_unknown reused formal 'u' (and created memberships) while u_snap stayed snapshot-only.
+  const id = await db.submit(input, new InlinePayloadStore());
+  const report = await new EventRunner(db, new InlinePayloadStore(), saver, {
+    writeEnabled: true,
+    researcher: async (req) => {
+      if (req.kind === "normalization_cross_check") return { crossAnswer: { issues: [] }, evidence: [] };
+      const items = (
+        req.context as {
+          items: Array<{ itemKey: string; allowedIds: string[]; evidence: Array<{ key: string }> }>;
+        }
+      ).items;
+      return {
+        batchAnswer: {
+          items: items.map((item) => ({
+            itemKey: item.itemKey,
+            verdict: "distinct" as const,
+            targetId: null,
+            evidenceRefs: item.evidence.map((e) => e.key),
+            reason: "测试确认不同人",
+            personAssessments: item.allowedIds.map((candidateId) => ({
+              candidateId,
+              nameRelation: "different" as const,
+              samePersonPlausibility: "low" as const,
+              reason: "测试不同人",
+            })),
+          })),
+        },
+        evidence: [],
+      };
+    },
+  }).run(id);
+  assert.equal(report?.status, "completed");
+  assert.equal(report?.importedRows, 3);
+  const results = (await pool.query('SELECT "organizationId","organizationNameSnapshot",mark FROM public."RaceResult"')).rows;
+  assert.equal(results.filter((r) => r.organizationId === "u").length, 2);
+  const snapRow = results.find((r) => r.mark === "29:30.00");
+  assert.equal(snapRow?.organizationId, null);
+  assert.equal(snapRow?.organizationNameSnapshot, "地域市民ランナーズ");
+  assert.equal((await pool.query('SELECT count(*)::int n FROM public."Membership" WHERE "organizationId"=\'u\'')).rows[0].n, 2);
 });

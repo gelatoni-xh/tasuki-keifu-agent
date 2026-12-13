@@ -432,7 +432,9 @@ export class BusinessWriter {
       }
       case "merge_person":
       case "merge_organization": {
-        before = await merge(c, op);
+        before = await merge(c, op, {
+          deduplicateMemberships: op.kind === "merge_organization",
+        });
         entityType = op.kind === "merge_person" ? "Person" : "Organization";
         entityId = op.canonicalId;
         break;
@@ -486,9 +488,67 @@ export class BusinessWriter {
   }
 }
 
+export async function deduplicateEntityMemberships(
+  c: PoolClient,
+  column: "personId" | "organizationId",
+  entityId: string,
+): Promise<Array<{ deletedId: string; retainedId: string }>> {
+  const rows = (
+    await c.query(
+      `SELECT * FROM public."Membership" WHERE "${column}"=$1 ORDER BY "createdAt" ASC, id ASC FOR UPDATE`,
+      [entityId],
+    )
+  ).rows;
+  const fields = [
+    "personId",
+    "organizationId",
+    "type",
+    "role",
+    "faculty",
+    "department",
+    "cohort",
+    "startDate",
+    "endDate",
+    "startYear",
+    "endYear",
+    "startDateBasis",
+    "endDateBasis",
+    "endState",
+    "exclusivityGroup",
+  ];
+  const seen = new Map<string, Record<string, unknown>>();
+  const removed: Array<{ deletedId: string; retainedId: string }> = [];
+  for (const row of rows) {
+    const sig = JSON.stringify(fields.map((k) => row[k] ?? null));
+    const retained = seen.get(sig);
+    if (!retained) {
+      seen.set(sig, row);
+      continue;
+    }
+    const retainedId = String(retained.id);
+    const deletedId = String(row.id);
+    await c.query(
+      `UPDATE public."Membership" SET "dateEvidence"=COALESCE("dateEvidence",'{}'::jsonb)||jsonb_build_object('deduplicatedMemberships',COALESCE("dateEvidence"->'deduplicatedMemberships','[]'::jsonb)||jsonb_build_array($2::jsonb)),"updatedAt"=clock_timestamp() WHERE id=$1`,
+      [retainedId, JSON.stringify(row)],
+    );
+    await c.query('DELETE FROM public."Membership" WHERE id=$1', [deletedId]);
+    removed.push({ deletedId, retainedId });
+  }
+  return removed;
+}
+
+export async function mergeEntities(
+  c: PoolClient,
+  op: Extract<Operation, { kind: "merge_person" | "merge_organization" }>,
+  options: { deduplicateMemberships?: boolean } = { deduplicateMemberships: true },
+) {
+  return merge(c, op, options);
+}
+
 async function merge(
   c: PoolClient,
   op: Extract<Operation, { kind: "merge_person" | "merge_organization" }>,
+  options: { deduplicateMemberships?: boolean } = {},
 ) {
   if (!op.evidence.length || op.canonicalId === op.duplicateId)
     throw new Error("Merge requires evidence and distinct targets");
@@ -605,6 +665,9 @@ async function merge(
       'DELETE FROM public."PlayerRelationCache" WHERE "personId"=ANY($1::text[])',
       [[op.canonicalId, op.duplicateId]],
     );
+  const deduplicatedMemberships = options.deduplicateMemberships
+    ? await deduplicateEntityMemberships(c, column, op.canonicalId)
+    : [];
   await c.query(`DELETE FROM public."${table}" WHERE id=$1`, [op.duplicateId]);
   await c.query(
     `UPDATE public."${table}" SET "updatedAt"=clock_timestamp() WHERE id=$1`,
@@ -614,6 +677,7 @@ async function merge(
     canonical: entities.find((e) => e.id === op.canonicalId),
     duplicate,
     movedCounts,
+    deduplicatedMemberships: deduplicatedMemberships.length,
   };
 }
 async function split(

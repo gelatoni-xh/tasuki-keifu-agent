@@ -1,0 +1,624 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { normalizeOrganizations, normalizePeople, governMemberships } from "../agents.js";
+import { mapWithConcurrency } from "../config.js";
+import {
+  CONTRACT_VERSION,
+  emptyMetrics,
+  manifestSchema,
+  type BatchInput,
+  type Context,
+} from "../contracts.js";
+import { buildBatchGraph } from "../graph.js";
+import {
+  chunkBatchRequests,
+  chunkCrossCheckBatchInputs,
+  deepResearch,
+  initialNormalization,
+  lightBatch,
+  NORMALIZATION_POLICY_VERSION,
+  shouldSkipNormalizationCrossCheck,
+} from "../normalization.js";
+import type { Researcher, ResearchRequest } from "../research.js";
+import { resolutionFileSchema } from "../resolver.js";
+import {
+  isForeignNameMatch,
+  isLightweightTypoRecallMatch,
+  isStrictPersonNameMatch,
+} from "../rules.js";
+import { DirectoryPayloadStore, InlinePayloadStore } from "../storage.js";
+
+function baseBatch(): BatchInput {
+  return manifestSchema.parse({
+    version: CONTRACT_VERSION,
+    requestKey: "wave3-test",
+    eventEditionId: "ed-1",
+    mode: "dry_run",
+    batches: [
+      {
+        unitType: "group",
+        unitKey: "1",
+        sequence: 0,
+        sourceId: "src-1",
+        raceSlug: "wave3-race-1",
+        organizations: [{ key: "o1", name: "青山学院大学", type: "university" }],
+        rows: [
+          {
+            key: "r1",
+            sourceKey: "athlete-1",
+            name: "試験太郎",
+            organizationKey: "o1",
+            mark: "28:30.00",
+            memberships: [],
+            pbs: [],
+          },
+        ],
+      },
+    ],
+  }).batches[0];
+}
+
+function baseContext(): Context {
+  return {
+    raceId: "race-1",
+    editionId: "ed-1",
+    raceDate: "2026-11-01",
+    source: { id: "src-1", reliability: 4 },
+    sources: [{ id: "src-1", reliability: 4 }],
+    organizations: [
+      {
+        id: "org-agu",
+        slug: "aoyama-gakuin-university",
+        nameJa: "青山学院大学",
+        type: "university",
+        aliases: ["青学大"],
+      },
+      {
+        id: "org-kao",
+        slug: "kao",
+        nameJa: "花王",
+        type: "corporate_team",
+        aliases: ["Kao"],
+      },
+      {
+        id: "org-club-existing",
+        slug: "tokyo-rc",
+        nameJa: "東京RC",
+        type: "club",
+      },
+    ],
+    people: [{ id: "p-1", slug: "taro", displayNameJa: "試験太郎" }],
+    memberships: [],
+    pbs: [],
+    sourceMappings: [
+      { sourceId: "src-1", entityType: "person", sourceKey: "athlete-1", personId: "p-1" },
+    ],
+  };
+}
+
+test("#20 unknown organization uniquely matching formal org reuses it and generates membership; unmatched/ambiguous/club stay snapshot-only", async () => {
+  const data = baseBatch();
+  data.organizations = [
+    { key: "u_match", name: "青学大", type: "unknown" },
+    { key: "u_nomatch", name: "市民ランニングクラブ", type: "unknown" },
+    { key: "u_club_only", name: "東京RC", type: "unknown" },
+    { key: "u_ambig", name: "重複大学", type: "unknown" },
+    { key: "explicit_club", name: "花王", type: "club" },
+  ];
+  data.rows = [
+    { key: "r_match", sourceKey: "athlete-1", name: "試験太郎", organizationKey: "u_match", mark: "28:10.00", memberships: [], pbs: [] },
+    { key: "r_nomatch", name: "未登録一郎", organizationKey: "u_nomatch", mark: "29:10.00", memberships: [], pbs: [] },
+    { key: "r_club_only", name: "未登録二郎", organizationKey: "u_club_only", mark: "29:20.00", memberships: [], pbs: [] },
+    { key: "r_ambig", name: "未登録三郎", organizationKey: "u_ambig", mark: "29:30.00", memberships: [], pbs: [] },
+    { key: "r_explicit_club", name: "未登録四郎", organizationKey: "explicit_club", mark: "29:40.00", memberships: [], pbs: [] },
+  ];
+  const ctx = baseContext();
+  ctx.organizations.push(
+    { id: "dup-u1", slug: "dup-1", nameJa: "重複大学", type: "university" },
+    { id: "dup-u2", slug: "dup-2", nameJa: "重複大学", type: "university" },
+  );
+
+  let llmCalls = 0;
+  const result = await buildBatchGraph({
+    loadContext: async () => ctx,
+    research: async () => {
+      llmCalls++;
+      throw new Error("Should not call LLM for unknown org formal lookup or clean rule rows");
+    },
+  }).invoke({ batchId: "wave3-unknown-org", input: data, mode: "dry_run" });
+
+  assert.equal(llmCalls, 0);
+  assert.equal(result.resolution.organizationMap.u_match, "org-agu");
+  assert.equal(result.resolution.organizationMap.u_nomatch, undefined);
+  assert.equal(result.resolution.organizationMap.u_club_only, undefined);
+  assert.equal(result.resolution.organizationMap.u_ambig, undefined);
+  assert.equal(result.resolution.organizationMap.explicit_club, undefined);
+
+  // Formal reused org generates race_result with organizationId AND implicit university membership!
+  const matchedResult = result.plan.changes.find(
+    (c) => c.operation.kind === "race_result" && c.operation.row.key === "r_match",
+  );
+  assert.ok(matchedResult && matchedResult.operation.kind === "race_result");
+  assert.equal(matchedResult.operation.organizationId, "org-agu");
+  assert.ok(
+    result.plan.changes.some(
+      (c) =>
+        c.operation.kind === "membership" &&
+        c.operation.membership.personId === "p-1" &&
+        c.operation.membership.organizationId === "org-agu",
+    ),
+    "reused formal org from unknown input must trigger implicit membership",
+  );
+
+  // Snapshot-only orgs keep organizationNameSnapshot and never create organizations or memberships.
+  assert.equal(result.plan.changes.some((c) => c.operation.kind === "create_organization"), false);
+  for (const [rowKey, expectedName] of [
+    ["r_nomatch", "市民ランニングクラブ"],
+    ["r_club_only", "東京RC"],
+    ["r_ambig", "重複大学"],
+    ["r_explicit_club", "花王"],
+  ] as const) {
+    const rr = result.plan.changes.find(
+      (c) => c.operation.kind === "race_result" && c.operation.row.key === rowKey,
+    );
+    assert.ok(rr && rr.operation.kind === "race_result");
+    assert.equal(rr.operation.organizationId, undefined);
+    assert.equal(rr.operation.organizationNameSnapshot, expectedName);
+  }
+});
+
+test("#21 zero-dispute rule-only batch skips normalization_cross_check LLM completely; disputes still invoke it", async () => {
+  const data = baseBatch();
+  const ctx = baseContext();
+  const calls: ResearchRequest[] = [];
+  const res = await buildBatchGraph({
+    loadContext: async () => ctx,
+    research: async (req) => {
+      calls.push(req);
+      if (req.kind === "normalization_cross_check") {
+        return { crossAnswer: { issues: [] }, evidence: [] };
+      }
+      throw new Error(`Unexpected research call: ${req.kind}`);
+    },
+  }).invoke({ batchId: "wave3-skip-cc", input: data, mode: "dry_run" });
+
+  assert.equal(calls.length, 0, "clean rule-only batch should skip normalization_cross_check LLM");
+  assert.equal(res.resolution.metrics.normalizationPolicyVersion, NORMALIZATION_POLICY_VERSION);
+  const ccStage = res.resolution.metrics.normalizationStages?.find(
+    (s) => s.stage === "normalization_cross_check",
+  );
+  assert.ok(ccStage);
+  assert.equal(ccStage.remainingCount, 0);
+  assert.equal(ccStage.durationMs, 0);
+
+  // Adding a same-race duplicate mapping must disable the skip and run cross-check.
+  const dupData = baseBatch();
+  dupData.rows.push({
+    key: "r2",
+    sourceKey: "athlete-1-dup",
+    name: "試験太郎",
+    organizationKey: "o1",
+    mark: "28:40.00",
+    memberships: [],
+    pbs: [],
+  });
+  const dupCtx = baseContext();
+  dupCtx.sourceMappings.push({
+    sourceId: "src-1",
+    entityType: "person",
+    sourceKey: "athlete-1-dup",
+    personId: "p-1",
+  });
+  const dupCalls: ResearchRequest[] = [];
+  await buildBatchGraph({
+    loadContext: async () => dupCtx,
+    research: async (req) => {
+      dupCalls.push(req);
+      return { crossAnswer: { issues: [] }, evidence: [] };
+    },
+  }).invoke({ batchId: "wave3-dup-cc", input: dupData, mode: "dry_run" });
+  assert.equal(
+    dupCalls.filter((c) => c.kind === "normalization_cross_check").length,
+    1,
+    "same-race duplicate must still run cross-check",
+  );
+
+  // Verify shouldSkipNormalizationCrossCheck returns false when create_organization is present.
+  const state = initialNormalization();
+  assert.equal(
+    shouldSkipNormalizationCrossCheck(data, state, {
+      organizationMap: { o1: "gov_new" },
+      personMap: { r1: "p-1" },
+      findings: [],
+      changes: [
+        {
+          key: "org:new",
+          idempotencyKey: "k",
+          operation: {
+            kind: "create_organization",
+            entity: { id: "gov_new", slug: "new", nameJa: "新設大学", type: "university" },
+          },
+          expectedVersions: {},
+          reason: "new",
+          evidence: [],
+          agentKey: "normalization",
+        },
+      ],
+      metrics: emptyMetrics(),
+    }),
+    false,
+  );
+});
+
+test("#21 mapWithConcurrency, deepResearch, and membership research run concurrently with bounded concurrency and deterministic ordering", async () => {
+  let active = 0;
+  let peak = 0;
+  const output = await mapWithConcurrency([10, 20, 30, 40, 50], 2, async (item, idx) => {
+    active++;
+    peak = Math.max(peak, active);
+    await new Promise((resolve) => setTimeout(resolve, idx % 2 === 0 ? 25 : 10));
+    active--;
+    return item * 2;
+  });
+  assert.deepEqual(output, [20, 40, 60, 80, 100]);
+  assert.equal(peak, 2);
+
+  // deepResearch concurrency check
+  let deepActive = 0;
+  let deepPeak = 0;
+  const data = baseBatch();
+  data.rows = [
+    { key: "a", name: "同名太郎", organizationKey: "o1", memberships: [], pbs: [] },
+    { key: "b", name: "同名二郎", organizationKey: "o1", memberships: [], pbs: [] },
+    { key: "c", name: "同名三郎", organizationKey: "o1", memberships: [], pbs: [] },
+  ];
+  const ctx = baseContext();
+  ctx.people = [
+    { id: "pa1", slug: "pa1", displayNameJa: "同名太郎" },
+    { id: "pa2", slug: "pa2", displayNameJa: "同名太郎" },
+    { id: "pb1", slug: "pb1", displayNameJa: "同名二郎" },
+    { id: "pb2", slug: "pb2", displayNameJa: "同名二郎" },
+    { id: "pc1", slug: "pc1", displayNameJa: "同名三郎" },
+    { id: "pc2", slug: "pc2", displayNameJa: "同名三郎" },
+  ];
+  const state = initialNormalization();
+  for (const [k, ids] of [
+    ["a", ["pa1", "pa2"]],
+    ["b", ["pb1", "pb2"]],
+    ["c", ["pc1", "pc2"]],
+  ] as const) {
+    state.requests[`person_identity:${k}`] = {
+      kind: "person_identity",
+      subjectRef: k,
+      question: "判断身份",
+      context: {
+        row: { key: k },
+        candidates: ids.map((id) => ({ id })),
+      },
+      allowedIds: [...ids],
+      allowNetwork: true,
+      providedEvidence: [],
+    };
+  }
+  const deepRes = await deepResearch(
+    state,
+    { organizationMap: { o1: "org-agu" }, personMap: {}, findings: [], changes: [], metrics: emptyMetrics() },
+    async (req) => {
+      deepActive++;
+      deepPeak = Math.max(deepPeak, deepActive);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      deepActive--;
+      return {
+        answer: {
+          verdict: "match",
+          targetId: req.allowedIds[0],
+          duplicateIds: [],
+          reason: "官网确认",
+          evidence: [{ url: `https://example.org/${req.subjectRef}`, quote: "确认" }],
+          corrections: [],
+          split: null,
+        },
+        evidence: [{ url: `https://example.org/${req.subjectRef}`, quote: "确认" }],
+      };
+    },
+    2,
+  );
+  assert.equal(deepPeak, 2, "deepResearch should execute up to concurrency=2 in parallel");
+  assert.equal(deepRes.decisions["person_identity:a"]?.answer?.targetId, "pa1");
+  assert.equal(deepRes.decisions["person_identity:b"]?.answer?.targetId, "pb1");
+  assert.equal(deepRes.decisions["person_identity:c"]?.answer?.targetId, "pc1");
+
+  // governMemberships conflict research concurrency check
+  let memActive = 0;
+  let memPeak = 0;
+  const memData = baseBatch();
+  memData.rows = [
+    { key: "m1", name: "履历一", organizationKey: "o1", grade: 1, memberships: [{ organizationKey: "o1", type: "enrolled", startDate: "2026-04-01", endState: "unknown" }], pbs: [] },
+    { key: "m2", name: "履历二", organizationKey: "o1", grade: 1, memberships: [{ organizationKey: "o1", type: "enrolled", startDate: "2026-04-01", endState: "unknown" }], pbs: [] },
+  ];
+  const memCtx = baseContext();
+  memCtx.people = [
+    { id: "pm1", slug: "pm1", displayNameJa: "履历一" },
+    { id: "pm2", slug: "pm2", displayNameJa: "履历二" },
+  ];
+  memCtx.memberships = [
+    { id: "ex1", personId: "pm1", organizationId: "org-agu", organizationType: "university", type: "enrolled", startDate: "2023-04-01", startBasis: "source", endBasis: "unknown", endState: "unknown" },
+    { id: "ex2", personId: "pm2", organizationId: "org-agu", organizationType: "university", type: "enrolled", startDate: "2023-04-01", startBasis: "source", endBasis: "unknown", endState: "unknown" },
+  ];
+  const memOut = await governMemberships(
+    "b-mem",
+    memData,
+    memCtx,
+    { organizationMap: { o1: "org-agu" }, personMap: { m1: "pm1", m2: "pm2" }, findings: [], changes: [], metrics: emptyMetrics() },
+    async (req) => {
+      memActive++;
+      memPeak = Math.max(memPeak, memActive);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      memActive--;
+      return {
+        answer: {
+          verdict: "keep_membership" as const,
+          targetId: null,
+          duplicateIds: [],
+          reason: `确认保持 ${req.subjectRef}`,
+          evidence: [{ url: "https://example.org/roster", quote: "在籍" }],
+          corrections: [],
+          split: null,
+        },
+        evidence: [{ url: "https://example.org/roster", quote: "在籍" }],
+      };
+    },
+    2,
+  );
+  assert.equal(memPeak, 2, "membership conflict research should run concurrently up to concurrency=2");
+  assert.equal(memOut.findings.filter((f) => f.status === "unresolved").length, 0);
+});
+
+test("#22 InlinePayloadStore round-trips gzip without disk; DirectoryPayloadStore prefers DB gzip and falls back to disk", async () => {
+  const data = baseBatch();
+  const inline = new InlinePayloadStore();
+  const stored = await inline.put(data);
+  assert.ok(stored.gzip.byteLength > 0);
+  const decoded = await inline.get(stored.ref, stored.hash, stored.gzip);
+  assert.deepEqual(decoded, data);
+  await assert.rejects(() => inline.get(stored.ref, "0".repeat(64), stored.gzip), /hash mismatch/);
+  await assert.rejects(() => inline.get(stored.ref, stored.hash, null), /GOVERNANCE_PAYLOAD_DIR/);
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), "wave3-payload-test-"));
+  try {
+    const dirStore = new DirectoryPayloadStore(dir);
+    // DB-first: even though file does not exist in `dir`, passing gzip succeeds.
+    const fromDb = await dirStore.get(stored.ref, stored.hash, stored.gzip);
+    assert.deepEqual(fromDb, data);
+    // Disk fallback: store on disk, then read with payloadGzip = null.
+    const written = await dirStore.put(data);
+    const fromDisk = await dirStore.get(written.ref, written.hash, null);
+    assert.deepEqual(fromDisk, data);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("#23 batch chunking splits large lightBatch and crossCheck inputs without losing items or splitting orgs", async () => {
+  const ctx = baseContext();
+  const requests: ResearchRequest[] = Array.from({ length: 45 }, (_, i) => ({
+    kind: "person_identity",
+    subjectRef: `r${i}`,
+    question: "判断身份",
+    context: { row: { key: `r${i}`, name: `選手${i}` } },
+    allowedIds: [`p${i}`],
+    allowNetwork: false,
+    providedEvidence: [{ sourceId: "src-1", sourceKey: `r${i}` }],
+  }));
+  const chunks = chunkBatchRequests(requests, ctx, { maxItems: 20 });
+  assert.deepEqual(
+    chunks.map((c) => c.length),
+    [20, 20, 5],
+  );
+
+  // lightBatch executes across multiple chunks and merges all 45 item decisions.
+  const state = initialNormalization();
+  for (const r of requests) {
+    state.requests[`person_identity:${r.subjectRef}`] = r;
+  }
+  const chunkSizes: number[] = [];
+  const fakeResearch: Researcher = async (req) => {
+    const items = (
+      req.context as {
+        items: Array<{ itemKey: string; allowedIds: string[]; evidence: Array<{ key: string }> }>;
+      }
+    ).items;
+    chunkSizes.push(items.length);
+    return {
+      batchAnswer: {
+        items: items.map((item) => ({
+          itemKey: item.itemKey,
+          verdict: "distinct" as const,
+          targetId: null,
+          evidenceRefs: item.evidence.map((e) => e.key),
+          reason: "独立选手",
+          personAssessments: item.allowedIds.map((candidateId) => ({
+            candidateId,
+            nameRelation: "different" as const,
+            samePersonPlausibility: "low" as const,
+            reason: "不同选手",
+          })),
+        })),
+      },
+      evidence: [],
+    };
+  };
+  const updated = await lightBatch(
+    "person",
+    state,
+    { organizationMap: {}, personMap: {}, findings: [], changes: [], metrics: emptyMetrics() },
+    ctx,
+    fakeResearch,
+    { maxItems: 20 },
+  );
+  assert.deepEqual(chunkSizes, [20, 20, 5]);
+  assert.equal(Object.keys(updated.decisions).length, 45);
+
+  // chunkCrossCheckBatchInputs groups by organizationKey so same-org rows stay together.
+  const largeBatch = baseBatch();
+  largeBatch.organizations = [
+    { key: "orgA", name: "大学A", type: "university" },
+    { key: "orgB", name: "大学B", type: "university" },
+    { key: "orgC", name: "大学C", type: "university" },
+  ];
+  largeBatch.rows = [
+    ...Array.from({ length: 30 }, (_, i) => ({ key: `a${i}`, name: `A${i}`, organizationKey: "orgA", memberships: [], pbs: [] })),
+    ...Array.from({ length: 30 }, (_, i) => ({ key: `b${i}`, name: `B${i}`, organizationKey: "orgB", memberships: [], pbs: [] })),
+    ...Array.from({ length: 30 }, (_, i) => ({ key: `c${i}`, name: `C${i}`, organizationKey: "orgC", memberships: [], pbs: [] })),
+  ];
+  const resolution = {
+    organizationMap: { orgA: "org-agu", orgB: "org-kao", orgC: "org-agu" },
+    personMap: Object.fromEntries(largeBatch.rows.map((r) => [r.key, `p-${r.key}`])),
+    findings: [],
+    changes: [],
+    metrics: emptyMetrics(),
+  };
+  const ccChunks = chunkCrossCheckBatchInputs(largeBatch, ctx, initialNormalization(), resolution, { maxRows: 60 });
+  assert.equal(ccChunks.length, 2);
+  assert.equal(ccChunks[0].rows.length, 60);
+  assert.equal(ccChunks[1].rows.length, 30);
+  assert.deepEqual(
+    ccChunks[0].organizations.map((o) => o.key).sort(),
+    ["orgA", "orgB"],
+  );
+  assert.deepEqual(
+    ccChunks[1].organizations.map((o) => o.key),
+    ["orgC"],
+  );
+});
+
+test("#23 foreign-name Katakana↔Latin and kanji typo recall expand candidates without loosening strict auto-match", async () => {
+  assert.equal(isForeignNameMatch("Alexander MUTISO", "アレクサンダー・ムティソ"), true);
+  assert.equal(isForeignNameMatch("ガユ・サミュエル", "サミュエル・ガユ"), true);
+  assert.equal(isForeignNameMatch("KISAISA LEDAMA", "キサイサ レダマ"), true);
+  assert.equal(isForeignNameMatch("Alexander MUTISO", "Samuel GAYU"), false);
+  assert.equal(isForeignNameMatch("吉田悠騎", "吉田悠基"), false);
+
+  assert.equal(isLightweightTypoRecallMatch("吉田悠騎", "吉田悠基"), true);
+  assert.equal(isLightweightTypoRecallMatch("佐藤大", "佐藤大樹"), true);
+  assert.equal(isLightweightTypoRecallMatch("佐藤翔", "佐藤健"), false);
+  assert.equal(isLightweightTypoRecallMatch("選手a", "選手b"), false);
+  assert.equal(isLightweightTypoRecallMatch("吉田悠騎", "吉田悠騎"), false);
+
+  assert.equal(
+    isStrictPersonNameMatch({ name: "Alexander MUTISO" }, { displayNameJa: "アレクサンダー・ムティソ" }),
+    false,
+  );
+  assert.equal(
+    isStrictPersonNameMatch({ name: "吉田悠騎" }, { displayNameJa: "吉田悠基" }),
+    false,
+  );
+
+  // Verify normalizePeople recalls both into triage and NEVER auto-matches them as deterministic rules!
+  const data = baseBatch();
+  data.organizations = [{ key: "o1", name: "青山学院大学", type: "university" }];
+  data.rows = [
+    { key: "foreign", name: "Alexander MUTISO", organizationKey: "o1", memberships: [], pbs: [] },
+    { key: "typo", name: "吉田悠騎", organizationKey: "o1", memberships: [], pbs: [] },
+  ];
+  const ctx = baseContext();
+  ctx.people = [
+    { id: "p-mutiso", slug: "mutiso", displayNameJa: "アレクサンダー・ムティソ" },
+    { id: "p-yoshida", slug: "yoshida", displayNameJa: "吉田悠基" },
+  ];
+  ctx.memberships = [
+    { id: "m-mutiso", personId: "p-mutiso", organizationId: "org-agu", organizationType: "university", type: "enrolled", startBasis: "unknown", endBasis: "unknown", endState: "unknown" },
+    { id: "m-yoshida", personId: "p-yoshida", organizationId: "org-agu", organizationType: "university", type: "enrolled", startBasis: "unknown", endBasis: "unknown", endState: "unknown" },
+  ];
+  const seen = new Map<string, string[]>();
+  const res = await normalizePeople(
+    "b-recall",
+    data,
+    ctx,
+    { organizationMap: { o1: "org-agu" }, personMap: {}, findings: [], changes: [], metrics: emptyMetrics() },
+    async (req) => {
+      seen.set(req.subjectRef, req.allowedIds);
+      return { stopReason: "pending_normalization", evidence: [] };
+    },
+    true,
+  );
+  assert.deepEqual(seen.get("foreign"), ["p-mutiso"]);
+  assert.deepEqual(seen.get("typo"), ["p-yoshida"]);
+  assert.ok(res.findings.some((f) => f.subjectRef === "foreign" && f.status === "unresolved"));
+  assert.ok(res.findings.some((f) => f.subjectRef === "typo" && f.status === "unresolved"));
+});
+
+test("#18 resolutionFileSchema validates all 5 decision types and rejects invalid shapes", () => {
+  const valid = resolutionFileSchema.parse({
+    version: "governance-resolution/1",
+    actorId: "operator-test",
+    decisions: [
+      {
+        kind: "merge_person",
+        canonicalId: "p1",
+        duplicateId: "p2",
+        reason: "官网确认同人",
+        evidence: [{ url: "https://example.org/p1", quote: "同人" }],
+        profilePatch: { displayNameEn: "Taro Test", birthDate: "2002-05-01" },
+      },
+      {
+        kind: "merge_organization",
+        canonicalId: "o1",
+        duplicateId: "o2",
+        reason: "学校更名合并",
+        evidence: [{ quote: "旧校名" }],
+      },
+      {
+        kind: "bind_race_result_person",
+        personId: "p1",
+        raceId: "r1",
+        sourceId: "s1",
+        row: { key: "row-1", mark: "28:15.00", rank: 1 },
+        reason: "人工确认身份后补录成绩",
+      },
+      {
+        kind: "bind_race_result_organization",
+        raceResultIds: ["rr-1"],
+        organizationId: "o1",
+        reason: "确认正式所属",
+      },
+      {
+        kind: "resolve_finding",
+        findingIds: ["11111111-1111-4111-8111-111111111111"],
+        resolutionStatus: "ignored",
+        reason: "确认无需处理",
+      },
+    ],
+  });
+  assert.equal(valid.decisions.length, 5);
+
+  assert.throws(() =>
+    resolutionFileSchema.parse({
+      version: "governance-resolution/1",
+      decisions: [
+        {
+          kind: "merge_person",
+          canonicalId: "p1",
+          duplicateId: "p2",
+          reason: "缺证据",
+          evidence: [],
+        },
+      ],
+    }),
+  );
+  assert.throws(() =>
+    resolutionFileSchema.parse({
+      version: "governance-resolution/1",
+      decisions: [
+        {
+          kind: "bind_race_result_person",
+          personId: "p1",
+          reason: "缺少 raceResultId 或完整 row",
+        },
+      ],
+    }),
+  );
+});

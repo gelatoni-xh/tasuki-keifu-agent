@@ -8,7 +8,7 @@
 
 1. 赛事、赛事届次、Race 和 Source 必须先在主站业务库中建立。本服务不会创建赛事壳或调用旧赛事导入写入函数。
 2. 每个任务包含一个或多个显式批次。每个批次指定 `unitType`（`leg`、`heat` 或 `group`）、`unitKey`、`sequence`、`raceSlug` 和来源数据。
-3. 规则先处理可解释的标准化与确定性匹配。剩余身份疑难进入整批轻量归一化，再按分流门槛进入有限重试的研究；交叉校验检查组织与选手判断是否相互矛盾。组织仍未确认时挂起依赖它的选手结论；单组织网络核验支持唯一弱候选，独立证据确认后只对受影响选手重评一次，不形成循环。DNS 仅保留为成绩状态（不代表实际出场），与普通成绩行统一进入人物、Membership 与个人事实治理。
+3. 规则先处理可解释的标准化与确定性匹配（`unknown` 组织会先按规范名/别名精确查找唯一正式组织并复用，其余保持赛果快照）；纯规则无争议批次直接跳过 `normalization_cross_check` LLM 节点。剩余身份疑难进入整批轻量归一化（超大批次自动分片，并召回外文名片假名↔拉丁文与单字汉字笔误候选），再按分流门槛进入有限重试的研究（单实体联网研究默认并发 `2`，可由 `GOVERNANCE_RESEARCH_CONCURRENCY` 调整，上限 `5`）；交叉校验检查组织与选手判断是否相互矛盾。组织仍未确认时挂起依赖它的选手结论；单组织网络核验支持唯一弱候选，独立证据确认后只对受影响选手重评一次，不形成循环。DNS 仅保留为成绩状态（不代表实际出场），与普通成绩行统一进入人物、Membership 与个人事实治理。
 4. 每批在赛事任务内按顺序运行。严重 unresolved 会保留在治理记录并触发告警，不会自动改写为确定身份；普通 unresolved 不阻断有效行处理。
 5. `dry_run` 生成计划和报告，不写业务表。确认计划后，使用新的 `requestKey` 提交 `apply` 任务；apply 通过独立的只读/写入数据库连接和受控事务执行。
 
@@ -35,10 +35,11 @@ GOVERNANCE_MAIN_REPO=/path/to/tasuki-keifu bash scripts/test-governance-integrat
 
 - `GOVERNANCE_DATABASE_URL`：主站业务数据库中含 `governance` schema 的 runtime 连接。
 - `GOVERNANCE_READ_DATABASE_URL`：只读连接；apply 模式必须配置独立连接。
-- `GOVERNANCE_PAYLOAD_DIR`：持久化原始批次 payload 的绝对路径。
+- `GOVERNANCE_PAYLOAD_DIR`：可选；仅在需要读取 `payloadGzip` 为空的历史批次磁盘文件时配置。新提交批次的 gzip 原始载荷默认直接持久化在 `governance."GovernanceBatch"."payloadGzip"` 中，无需跨机同步 `.json.gz`。
 - `GOVERNANCE_WRITE_ENABLED`：在服务器 `.env.governance` 中设置 `true` 启用正式写入；设为 `false` 暂停领取 apply 任务，dry-run 仍可运行。部署会保留并校验此设置。
 - `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`GOVERNANCE_RESEARCH_MODEL`：可选的显式研究模型配置。未配置时规则流程仍可执行，需研究的严重疑难会保持 unresolved。
 - `GOVERNANCE_RESEARCH_TIMEOUT_MS`：单次研究请求超时（逻辑请求不设批上限，单次请求最多 3 次尝试）。
+- `GOVERNANCE_RESEARCH_CONCURRENCY`：单实体联网研究（单组织核验、选手深度研究、Membership 冲突研究）的有界并发度，默认 `2`，上限 `5`。
 - `GOVERNANCE_MAIL_ENABLED`、`MAIL_CONFIG`：邮件 worker 的显式开关与 SMTP/Resend 配置。
 
 真实环境配置请参考 [`deploy/governance-v2.env.example`](deploy/governance-v2.env.example)。不要提交凭据或复制生产连接字符串到开发环境。
@@ -52,9 +53,11 @@ node --import tsx src/governance-v2/cli.ts run TASK_UUID
 node --import tsx src/governance-v2/cli.ts status TASK_UUID
 node --import tsx src/governance-v2/cli.ts worker
 node --import tsx src/governance-v2/cli.ts retry TASK_UUID
+node --import tsx src/governance-v2/cli.ts resolve decisions.json           # 默认 dry-run 事务回滚校验
+node --import tsx src/governance-v2/cli.ts resolve decisions.json --apply   # 需 GOVERNANCE_WRITE_ENABLED=true
 ```
 
-`adapt` 将既有 `RaceImportPayload` 转成受校验的 manifest，不执行写入。先用 `dry_run` 检查计划和报告。只有在计划经过审核、数据库和写入开关已正确配置后，才提交 `apply`。失败任务必须先检查原因，再显式 `retry`；同一个赛事任务中的后续批次会在前序批次失败时停止。
+`adapt` 将既有 `RaceImportPayload` 转成受校验的 manifest，不执行写入。先用 `dry_run` 检查计划和报告。只有在计划经过审核、数据库和写入开关已正确配置后，才提交 `apply`。失败任务必须先检查原因，再显式 `retry`；同一个赛事任务中的后续批次会在前序批次失败时停止。`resolve` 用于人工复核 unresolved Finding 后执行受控事务回放（支持 `merge_person`、`merge_organization`、`bind_race_result_person`、`bind_race_result_organization`、`resolve_finding`，自动去重完全一致的 `Membership`、写 `AuditLog`、刷新批次/任务汇总状态并失效缓存）。
 
 邮件服务运维命令：
 

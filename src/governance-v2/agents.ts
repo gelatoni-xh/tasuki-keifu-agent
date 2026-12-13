@@ -1,4 +1,5 @@
 import { canonicalAssociation, decideAssociation } from "./registration.js";
+import { mapWithConcurrency } from "./config.js";
 // 修改履历或个人事实的规则、冲突分组与裁决门槛时，主动提醒用户评估观测页三语节点说明。
 // 未形成待发布版本时可暂缓更新图例，发布前须按实际规则 diff 再核对。
 import {
@@ -17,6 +18,9 @@ import {
 } from "./contracts.js";
 import {
   isDnsRow,
+  isFormalOrganizationType,
+  isPersonRecallMatch,
+  isStrictPersonNameMatch,
   academicWindow,
   adjacentSchoolWindow,
   reconcileAcademicDateBasis,
@@ -123,7 +127,7 @@ export async function normalizeOrganizations(
   const resolved = new Map<string, string>();
   for (const org of input.organizations) {
     out.metrics.ruleDecisions++;
-    if (["unknown", "club", "company"].includes(org.type)) continue;
+    if (["club", "company"].includes(org.type)) continue;
     const name = normalizeName(org.name),
       identity = `${name}:${org.type}`;
     const mapped = ctx.sourceMappings.find(
@@ -132,6 +136,68 @@ export async function normalizeOrganizations(
         m.entityType === "organization" &&
         m.sourceKey === (org.sourceKey ?? `org:${name}`),
     )?.organizationId;
+    if (org.type === "unknown") {
+      // Option A: unknown organizations first look up existing formal organizations by
+      // exact normalized name or alias; only a unique match is reused, otherwise keep snapshot-only.
+      const formalMapped = mapped &&
+        ctx.organizations.some((o) => o.id === mapped && isFormalOrganizationType(o.type))
+        ? mapped
+        : undefined;
+      const formalMatches = ctx.organizations.filter(
+        (o) =>
+          isFormalOrganizationType(o.type) &&
+          [o.nameJa, ...(o.aliases ?? [])].some(
+            (n) =>
+              normalizeOrganizationName(n) ===
+              normalizeOrganizationName(org.name),
+          ),
+      );
+      const formalId =
+        overrides[org.key] ??
+        formalMapped ??
+        (formalMatches.length === 1 ? formalMatches[0].id : undefined);
+      if (!formalId) continue;
+      const canonical = ctx.organizations.find((o) => o.id === formalId);
+      if (
+        canonical &&
+        normalizeName(canonical.nameJa) !== name &&
+        !canonical.aliases?.some((v) => normalizeName(v) === name)
+      ) {
+        out.changes.push(
+          change(
+            batchId,
+            `org_alias:${formalId}:${name}`,
+            {
+              kind: "name_variant",
+              entityType: "organization",
+              targetId: formalId,
+              value: org.name,
+            },
+            "normalization",
+            "保留已确认组织名称变体",
+          ),
+        );
+      }
+      out.organizationMap[org.key] = formalId;
+      resolved.set(identity, formalId);
+      if (mapped !== formalId) {
+        out.changes.push(
+          change(
+            batchId,
+            `org_ref:${org.sourceKey ?? name}`,
+            {
+              kind: "source_mapping",
+              entityType: "organization",
+              sourceKey: org.sourceKey ?? `org:${name}`,
+              targetId: formalId,
+            },
+            "normalization",
+            "保存组织来源映射",
+          ),
+        );
+      }
+      continue;
+    }
     const candidates = ctx.organizations.filter(
       (o) =>
         [o.nameJa, ...(o.aliases ?? [])].some(
@@ -310,13 +376,7 @@ export async function normalizePeople(
         m.entityType === entityType &&
         m.sourceKey === sourceKey,
     )?.personId;
-    let candidates = ctx.people.filter((p) =>
-      [p.displayNameJa, p.displayNameKana, ...(p.aliases ?? [])].filter((n): n is string => !!n).some((n) =>
-        [row.name, row.kana, row.roman]
-          .filter((v): v is string => !!v)
-          .some((v) => normalizeSearchName(n) === normalizeSearchName(v)),
-      ),
-    );
+    let candidates = ctx.people.filter((p) => isPersonRecallMatch(row, p));
     if (row.birthDate)
       candidates = candidates.filter(
         (p) => !p.birthDate || p.birthDate === row.birthDate,
@@ -366,7 +426,9 @@ export async function normalizePeople(
         );
       });
     };
-    const contextual = candidates.filter(p => !contradictoryCohort(p) &&
+    const contextual = candidates.filter(p =>
+      isStrictPersonNameMatch(row, p) &&
+      !contradictoryCohort(p) &&
       ctx.memberships.some(m => m.personId === p.id && hintedOrganizations.has(m.organizationId)));
     // A historical entry is identity evidence even for DNS. It never proves a
     // start, grade or Membership. Only compare independently canonicalized IDs.
@@ -384,6 +446,9 @@ export async function normalizePeople(
     const sourceOrganization = row.organizationKey
       ? input.organizations.find((o) => o.key === row.organizationKey)
       : undefined;
+    const resolvedOrgType = orgId
+      ? ctx.organizations.find((o) => o.id === orgId)?.type ?? sourceOrganization?.type
+      : sourceOrganization?.type;
     // A corporate-team affiliation does not conflict with a school history.
     // When every competing same-name profile is therefore non-conflicting and
     // one profile is already tied to the source team, keep the profile with
@@ -391,7 +456,7 @@ export async function normalizePeople(
     // prevents ordinary university-to-company transitions from falling into
     // expensive identity research.
     const nonConflictingCandidates = (() => {
-      if (!orgId || sourceOrganization?.type !== "corporate_team" || candidates.length < 1)
+      if (!orgId || resolvedOrgType !== "corporate_team" || candidates.length < 1)
         return undefined;
       const memberships = new Map(
         candidates.map((p) => [p.id, ctx.memberships.filter((m) => m.personId === p.id)]),
@@ -811,12 +876,15 @@ export function resolveMembershipRules(batchId: string, input: BatchInput, ctx: 
       ? res.organizationMap[implicitOrganization.key]
       : undefined;
     const hints = [...row.memberships];
+    const resolvedImplicitType = implicitOrganizationId
+      ? orgTypes.get(implicitOrganizationId) ?? implicitOrganization?.type
+      : implicitOrganization?.type;
     if (implicitOrganization && implicitOrganizationId &&
-        isMembershipOrganizationType(implicitOrganization.type) &&
+        isMembershipOrganizationType(resolvedImplicitType) &&
         !hints.some(h => h.organizationKey === implicitOrganization.key)) {
       hints.push({
         organizationKey: implicitOrganization.key,
-        type: implicitOrganization.type === "corporate_team" ? "affiliated" : "enrolled",
+        type: resolvedImplicitType === "corporate_team" ? "affiliated" : "enrolled",
         // Race representation is an observation, never a joining date or proof
         // of ongoing employment. Unknown dates stay unknown, including DNS/DNF.
         endState: "unknown",
@@ -1011,9 +1079,9 @@ export function collectMembershipConflicts(state: MembershipWork): MembershipWor
   return work;
 }
 export async function researchMembershipConflicts(input: BatchInput, ctx: Context, res: Resolution,
-  state: MembershipWork, research: Researcher): Promise<MembershipWork> {
+  state: MembershipWork, research: Researcher, concurrency = 2): Promise<MembershipWork> {
   const started = Date.now(), work = structuredClone(state);
-  for (const group of work.groups) {
+  const outcomes = await mapWithConcurrency(work.groups, concurrency, async (group) => {
     const memberships = work.memberships.filter(m => m.personId === group.personId);
     const outcome = await research({ kind: "membership_conflict", allowNetwork: true,
       subjectRef: group.personId, allowedIds: group.membershipIds,
@@ -1033,8 +1101,9 @@ export async function researchMembershipConflicts(input: BatchInput, ctx: Contex
     }, work.result.metrics);
     if (!outcome.answer && !["research_budget_exhausted", "research_not_configured", "research_scope_too_large", "identity_footprint_too_large", "research_has_no_verified_source_reference"].includes(outcome.stopReason ?? ""))
       throw new Error(`Membership research model failure: ${outcome.stopReason ?? "missing_answer"}`);
-    work.outcomes.push({ personId: group.personId, outcome });
-  }
+    return { personId: group.personId, outcome };
+  });
+  work.outcomes.push(...outcomes);
   work.result.metrics.durationMs += Date.now() - started;
   return work;
 }
@@ -1152,11 +1221,11 @@ export function finalizeMemberships(batchId: string, ctx: Context, state: Member
 
 // Compatibility entry point for membership-only callers and rule tests.
 export async function governMemberships(batchId: string, input: BatchInput, ctx: Context,
-  res: Resolution, research: Researcher): Promise<AgentResult> {
+  res: Resolution, research: Researcher, concurrency = 2): Promise<AgentResult> {
   let work = deduplicateMemberships(batchId, prepareMembershipContext(input, ctx, res));
   work = resolveMembershipRules(batchId, input, ctx, res, work);
   work = collectMembershipConflicts(inferMembershipTimeline(work, ctx));
-  work = validateMembershipDecisions(await researchMembershipConflicts(input, ctx, res, work, research));
+  work = validateMembershipDecisions(await researchMembershipConflicts(input, ctx, res, work, research, concurrency));
   return finalizeMemberships(batchId, ctx, work);
 }
 export function verifyFacts(
