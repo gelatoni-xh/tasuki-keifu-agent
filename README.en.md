@@ -2,7 +2,7 @@
 
 [![中文](https://img.shields.io/badge/阅读中文-README.md-555?style=flat-square)](README.md) [![English](https://img.shields.io/badge/Read%20English-README.en.md-1677ff?style=flat-square)](README.en.md) [![日本語](https://img.shields.io/badge/日本語で読む-README.ja.md-555?style=flat-square)](README.ja.md)
 
-`tasuki-keifu-agent` is the internal data-governance service for `tasuki-keifu`. Its current workflow is event- and unit-driven: existing event data is submitted and governed one leg, heat, or group at a time. The production entry point is the event governance runner in `src/governance-v2/cli.ts`. The older person-diagnosis and batch CLIs remain for compatibility; they are not the new event-import workflow.
+`tasuki-keifu-agent` is the internal data-governance service for `tasuki-keifu`. Its current workflow is event- and unit-driven: existing event data is submitted and governed one leg, heat, or group at a time. The production entry point is the event governance runner in `src/governance-v2/cli.ts`.
 
 ## Governance Workflow
 
@@ -23,9 +23,9 @@ An independent mail worker sends durable queued notifications. Event summaries i
 ## Local Development
 
 ```bash
-pnpm install
-pnpm typecheck
-pnpm test:governance
+npm ci
+npm run typecheck
+npm run test:governance
 GOVERNANCE_MAIN_REPO=/path/to/tasuki-keifu bash scripts/test-governance-integration.sh
 ```
 

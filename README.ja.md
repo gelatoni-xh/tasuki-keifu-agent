@@ -2,7 +2,7 @@
 
 [![中文](https://img.shields.io/badge/阅读中文-README.md-555?style=flat-square)](README.md) [![English](https://img.shields.io/badge/Read%20English-README.en.md-555?style=flat-square)](README.en.md) [![日本語](https://img.shields.io/badge/日本語で読む-README.ja.md-1677ff?style=flat-square)](README.ja.md)
 
-`tasuki-keifu-agent` は `tasuki-keifu` 内部のデータガバナンスサービスです。現在の処理は大会と区・組を単位に進み、既存の大会データを区・組ごとに投入して治理します。本番の入口は `src/governance-v2/cli.ts` の大会ガバナンスランナーです。旧選手診断とバッチ CLI は互換性のために残していますが、新しい大会取込フローではありません。
+`tasuki-keifu-agent` は `tasuki-keifu` 内部のデータガバナンスサービスです。現在の処理は大会と区・組を単位に進み、既存の大会データを区・組ごとに投入して治理します。本番の入口は `src/governance-v2/cli.ts` の大会ガバナンスランナーです。
 
 ## ガバナンスの流れ
 
@@ -23,9 +23,9 @@
 ## ローカル開発
 
 ```bash
-pnpm install
-pnpm typecheck
-pnpm test:governance
+npm ci
+npm run typecheck
+npm run test:governance
 GOVERNANCE_MAIN_REPO=/path/to/tasuki-keifu bash scripts/test-governance-integration.sh
 ```
 

@@ -2,7 +2,7 @@
 
 [![中文](https://img.shields.io/badge/阅读中文-README.md-1677ff?style=flat-square)](README.md) [![English](https://img.shields.io/badge/Read%20English-README.en.md-555?style=flat-square)](README.en.md) [![日本語](https://img.shields.io/badge/日本語で読む-README.ja.md-555?style=flat-square)](README.ja.md)
 
-`tasuki-keifu-agent` 是 `tasuki-keifu` 的内部数据治理服务。当前主流程以赛事和区/组为单位运行：先导入已存在的赛事数据，再逐批治理选手、组织、Membership、成绩与 PB。生产入口是 `src/governance-v2/cli.ts` 的 event governance runner；旧的个人诊断和批处理 CLI 仍保留作兼容用途，不是新赛事导入流程。
+`tasuki-keifu-agent` 是 `tasuki-keifu` 的内部数据治理服务。当前主流程以赛事和区/组为单位运行：先导入已存在的赛事数据，再逐批治理选手、组织、Membership、成绩与 PB。生产入口是 `src/governance-v2/cli.ts` 的 event governance runner。
 
 ## 治理流程
 
@@ -23,9 +23,9 @@
 ## 本地开发
 
 ```bash
-pnpm install
-pnpm typecheck
-pnpm test:governance
+npm ci
+npm run typecheck
+npm run test:governance
 GOVERNANCE_MAIN_REPO=/path/to/tasuki-keifu bash scripts/test-governance-integration.sh
 ```
 

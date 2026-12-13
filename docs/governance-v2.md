@@ -10,7 +10,7 @@
 4. worker 使用与主站共享的外部 Docker network 和命名 payload volume，内存限额 256 MiB、Node heap 上限 160 MiB。使用 Agent deploy workflow 更新 image/compose；先执行 `setup-checkpoints`，再启 worker。workflow 等待容器 healthcheck 通过，失败时恢复上一版 compose/image。正常部署移除旧 Agent API container，旧 Agent 数据库仍保留。
 5. 规则执行不依赖 LLM。模型显式设置 GOVERNANCE_RESEARCH_MODEL 和 OPENAI_API_KEY；provider 需支持 Responses、structured outputs 和 web_search。未配置时规则仍可运行，严重研究事项成为 unresolved。初始远端部署 `GOVERNANCE_WRITE_ENABLED=false`、`GOVERNANCE_MAIL_ENABLED=false`，不消费待写任务、不发邮件；试点前经 dry_run 验证后再启用。
 
-配置示例不含真实凭据，环境文件不得提交。命令示例用 `node --import tsx src/governance-v2/cli.ts`，也可用 `pnpm governance:event`。
+配置示例不含真实凭据，环境文件不得提交。命令示例用 `node --import tsx src/governance-v2/cli.ts`，也可用 `npm run governance:event --`。
 
 ## 输入示例
 
@@ -127,8 +127,8 @@ checkpoint 默认只清理完成 7 天后的成功/过时 attempt；失败任务
 ## 验证
 
 ```bash
-pnpm typecheck
-pnpm test:governance
+npm run typecheck
+npm run test:governance
 bash scripts/test-governance-integration.sh
 ```
 

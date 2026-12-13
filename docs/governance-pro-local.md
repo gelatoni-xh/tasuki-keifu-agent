@@ -12,9 +12,7 @@ to the child process without creating a credential file.
 
 `python3 scripts/governance-pro.py <governance CLI arguments>` uses the ordinary governance
 CLI, with its normal database, manifest, write and payload configuration. This is
-a local launcher; it does not configure or deploy the server worker. The ad hoc
-`pilot-nittai333-run.ts` launcher reads server-container configuration and does not
-inherit this model selection. Do not use that launcher as evidence of this setup.
+a local launcher; it does not configure or deploy the server worker.
 
 The previous 333 heat-1 dry-run lacked model configuration. Its measurements
 cover the rules/degraded path only. Keep that report as-is; do not relabel it as
@@ -42,16 +40,9 @@ verified protocol; the 120 s timeout, 4 MiB response limit, request-size limit,
 and persisted per-batch request budget still apply. There is currently no
 verified hard token or monetary ceiling on one provider request.
 
-Because the local checkout contains extensive unrelated work, deployment used
-`python3 scripts/deploy-governance-model-adapter.py --apply` to build a derivative
-of the existing production image, copying only `research.ts`. The worker image
-is `tasuki-keifu-agent:llm-pro-4434c06ae8f4`; the mail service was not recreated.
-The script requires an empty task table before enabling the worker and retains
-a Compose backup plus `tasuki-keifu-agent:before-llm-4434c06ae8f4` for rollback.
-The new container is healthy with writes disabled and no submitted experiment.
-This is a server deployment plus local source changes; no commit/push was made.
-A later full CI deployment must include the adapter source changes; uploading
-an old Compose file/image would otherwise replace this patch.
+The historical 2026-11-12 adapter hotpatch script (`deploy-governance-model-adapter.py`)
+has since been retired; all adapter source changes are now built and deployed via the
+standard `.github/workflows/deploy.yml` CI workflow.
 
 `scripts/governance-model-smoke.mjs` imports only the actual adapter and contracts,
 never the graph/runner/database. Run it through `docker exec -i` with Node's
