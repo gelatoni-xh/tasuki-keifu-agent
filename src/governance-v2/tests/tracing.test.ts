@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import { createGovernanceTracer, disableAutomaticGraphTracing } from "../tracing.js";
 import { emptyMetrics } from "../contracts.js";
 
@@ -67,4 +68,36 @@ test("v2 injects a LangGraph tracer into the v2 cloud project", () => {
   const tracer = createGovernanceTracer({ GOVERNANCE_LANGSMITH_TRACING: "true", LANGSMITH_API_KEY: "test-key" },
     { async createRun() {}, async updateRun() {}, async flush() {} } as never)!;
   assert.equal(tracer.graphCallbacks()[0].projectName, "tasuki-keifu-agent-v2");
+});
+
+test("v2 merges native LangGraph runs under the batch attempt root trace tree", async () => {
+  const created: Array<Record<string, unknown>> = [];
+  const client = {
+    async createRun(run: Record<string, unknown>) { created.push(run); },
+    async updateRun() {},
+    async flush() {},
+  };
+  const tracer = createGovernanceTracer({ GOVERNANCE_LANGSMITH_TRACING: "true", LANGSMITH_API_KEY: "test-key" }, client as never)!;
+  const attempt = tracer.startAttempt(scope, { unitType: "group" } as never);
+  const MiniState = Annotation.Root({ value: Annotation<number>() });
+  const graph = new StateGraph(MiniState)
+    .addNode("step", (s) => ({ value: s.value + 1 }))
+    .addEdge(START, "step")
+    .addEdge("step", END)
+    .compile({ name: "mini_graph" });
+  const out = await attempt.withGraphContext(() =>
+    graph.invoke({ value: 1 }),
+  );
+  assert.equal(out.value, 2);
+  attempt.end("succeeded");
+  await tracer.flush();
+  const root = created.find(r => r.name === "governance_batch_attempt");
+  const graphRuns = created.filter(r => r.name === "mini_graph");
+  const nodeRuns = created.filter(r => r.name === "step");
+  assert.ok(root?.id);
+  assert.equal(graphRuns.length, 1, "LangGraph root run should be created once");
+  assert.equal(nodeRuns.length, 1, "LangGraph node run should be created once");
+  assert.equal(graphRuns[0].parent_run_id, root.id);
+  assert.equal(graphRuns[0].trace_id, root.id);
+  assert.equal(nodeRuns[0].trace_id, root.id);
 });

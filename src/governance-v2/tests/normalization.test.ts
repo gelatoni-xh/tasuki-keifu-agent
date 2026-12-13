@@ -77,7 +77,37 @@ test("identity-unresolved rows do not create people or race results, while membe
   assert.equal(plan.changes.some(c => c.operation.kind === "race_result" && c.operation.row.key === "a"), false);
   assert.equal(plan.changes.some(c => c.operation.kind === "race_result" && c.operation.row.key === "b"), true);
   assert.equal(plan.summary.plannedRows, 2);
+  assert.equal(plan.summary.importedRows, 1);
   assert.equal(plan.summary.unresolved, 2);
+});
+test("identity-unresolved rows without sourceKey also drop observation source_mapping and temp person", () => {
+  const data = input();
+  const resolution = {
+    organizationMap: { o: "o1" },
+    personMap: { a: "gov_temporary", b: "pb" },
+    findings: [
+      { key: "identity:a", code: "identity_unresolved", subjectRef: "a", severity: "serious" as const,
+        status: "unresolved" as const, reason: "身份待确认", evidence: [] },
+    ],
+    changes: [{
+      key: "create:temporary", idempotencyKey: "temporary-no-sk", operation: {
+        kind: "create_person" as const,
+        entity: { id: "gov_temporary", slug: "person-gov_temporary", displayNameJa: "選手a" },
+      }, expectedVersions: {}, reason: "临时人物", evidence: [], agentKey: "normalization",
+    }, {
+      key: "mapping:observation", idempotencyKey: "mapping-obs", operation: {
+        kind: "source_mapping" as const, entityType: "governance_person_observation" as const,
+        sourceKey: "race:a", targetId: "gov_temporary",
+      }, expectedVersions: {}, reason: "来源观察映射", evidence: [], agentKey: "normalization",
+    } satisfies Change],
+    metrics: emptyMetrics(),
+  };
+  const emptyAgent = (agentKey: string) => ({ agentKey, skipped: true, findings: [], changes: [], metrics: emptyMetrics() });
+  const plan = buildPlan("batch", data, context(), resolution, emptyAgent("membership"), emptyAgent("person_facts"), "apply");
+  assert.equal(plan.changes.some(c => c.operation.kind === "create_person" && c.operation.entity.id === "gov_temporary"), false);
+  assert.equal(plan.changes.some(c => c.operation.kind === "source_mapping" && c.operation.targetId === "gov_temporary"), false);
+  assert.equal(plan.changes.some(c => c.operation.kind === "race_result" && c.operation.row.key === "a"), false);
+  assert.equal(plan.summary.importedRows, 1);
 });
 test("person graph plans compact kanji names and preserves non-kanji separators", async () => {
   const data = input();
@@ -693,4 +723,25 @@ test("team writer stores qualifier totals without snapshots and preserves ekiden
     assert.equal(queries.filter(sql => sql.startsWith('INSERT INTO public."TeamCompetitionLegSnapshot"')).length, leg ? 1 : 0);
     assert.equal(queries.filter(sql => sql.startsWith('INSERT INTO public."AuditLog"')).length, 1);
   }
+});
+
+test("kanji variant candidates are recalled for triage without auto-merging on exact name rule", async () => {
+  const data = input();
+  data.rows = [{ key: "v1", name: "野崎翔太郎", organizationKey: "o", memberships: [], pbs: [] }];
+  const ctx = context();
+  ctx.people = [{ id: "p-variant", slug: "nozaki", displayNameJa: "野﨑翔太郎" }];
+  const seenCandidates: string[][] = [];
+  const result = await normalizePeople(
+    "b",
+    data,
+    ctx,
+    { organizationMap: { o: "o1" }, personMap: {}, findings: [], changes: [], metrics: emptyMetrics() },
+    async (req) => {
+      seenCandidates.push(req.allowedIds);
+      return { stopReason: "pending_normalization", evidence: [] };
+    },
+    true,
+  );
+  assert.deepEqual(seenCandidates, [["p-variant"]]);
+  assert.ok(result.findings.some(f => f.subjectRef === "v1" && f.status === "unresolved"));
 });

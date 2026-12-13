@@ -27,9 +27,9 @@
 
 ## 当前已实现的 LangSmith 接入
 
-当前独立工作区的 v2 CLI 在 `run`、`work-once`、`worker` 命令中，开启 `GOVERNANCE_LANGSMITH_TRACING=true` 后，每个 batch attempt 建立根 run；Graph 节点与实际 Responses API 请求作为子 run。`membership_only` 绕过 Graph，仍记录 attempt 和研究请求。研究内部重试按实际物理请求分别计数；web search 是 Responses 内部工具调用，不是独立 LangGraph 节点。
+当前 v2 CLI 在 `run`、`work-once`、`worker` 命令中，开启 `GOVERNANCE_LANGSMITH_TRACING=true` 后，每个 batch attempt 建立 `governance_batch_attempt` 根 run；原生 LangGraph 节点执行轨迹（含 `full`、`membership_only`、`person_facts_only` 三种 Graph）与实际 Responses API 请求均挂载在同一根 run 之下形成单棵追踪树。研究内部重试按实际物理请求分别计数；web search 是 Responses 内部工具调用，不是独立 LangGraph 节点。
 
-根据用户决定，v2 不做业务内容脱敏。开启开关时，runner 给 LangGraph 显式注入原生 LangSmith tracer；原生 trace 可记录 Graph 输入、节点状态与输出。手工 attempt run 记录批次输入和最终计划，研究 run 记录请求上下文与结果及物理请求计数。API key 仍只用于认证，不作为 trace 字段。原生 Graph trace 和手工 attempt trace 当前是两组记录，通过 task/batch/attempt 标识关联；节点仅由原生 Graph trace 记录。物理请求 run 目前保存研究层请求与最终结果，尚未逐次保存 Responses 的原始 wire prompt/response。
+根据用户决定，v2 不做业务内容脱敏。开启开关时，runner 将带 `RunTree` 父子上下文的 LangChainTracer 注入 LangGraph；原生 trace 可记录 Graph 输入、节点状态与输出。根 attempt run 记录批次输入和最终计划，研究 run 记录请求上下文与结果及物理请求计数。API key 仍只用于认证，不作为 trace 字段。物理请求 run 目前保存研究层请求与最终结果，尚未逐次保存 Responses 的原始 wire prompt/response。
 
 LangSmith 客户端使用 1 秒超时，传输层在失败时立即停止 SDK 的重复尝试。手工发送异常只记一条本地警告，不抛入治理路径；结束时最多等待 1.5 秒冲刷，因此异常退出或持续网络故障仍可能丢失 trace。CLI 关闭环境变量触发的默认 Graph tracer，避免另起一个使用默认长超时的客户端；未开启 v2 tracing 时也不会自动上报。原生 tracer 在服务不可用时仍会输出 SDK 警告，后续可再收敛日志。
 
@@ -71,7 +71,6 @@ LangSmith 客户端使用 1 秒超时，传输层在失败时立即停止 SDK �
 
 - LangSmith 只记录本次代码部署后的新运行；旧治理记录不会凭空出现当时的 Graph 路径。历史汇总是否需要迁移，先确认用途和可重建程度。
 - 目前未把 LangSmith 根 run ID 写入数据库。仅凭共享的 task/batch/attempt ID 可搜索定位，但站点无法提供稳定直达链接。
-- 原生 Graph trace 与手工 attempt trace 尚未合为一棵树；后续应确定统一关联方式，避免在 LangSmith 统计中混淆两种 run。
 - 真实模型请求是否总能返回 token 和 web search 用量，仍需在受控运行中核验；云端合成 trace 不能验证这一点。
 - trace 发送采用限时异步冲刷，暂没有持久队列、投递成功指标或自动补传机制。是否值得增加，取决于实际丢失风险和个人项目成本。
 - 站点观测页在另一个仓库 `tasuki-keifu`，后续页面改动应在那里实施；Agent 仓库只负责产生可关联的运行数据。

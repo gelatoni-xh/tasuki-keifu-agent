@@ -23,6 +23,7 @@ export type Report = {
     code: string;
   }>;
   observability?: {
+    codeCommitSha?: string | null;
     eventDurationMs: number | null;
     queueWaitMs: number | null;
     attemptCount: number;
@@ -104,6 +105,29 @@ export function batchReportText(payload: {
       : []),
   ].join("\n");
 }
+async function loadNotificationIdentity(
+  c: { query: Pool["query"] },
+  taskId: string | null,
+  batchId: string | null,
+) {
+  const details = (await c.query(
+    `SELECT e."officialName", b."unitType", b."unitKey"
+       FROM governance."EventImportTask" t
+       LEFT JOIN public."CompetitionEdition" e ON e.id=t."inputManifest"->>'eventEditionId'
+       LEFT JOIN governance."GovernanceBatch" b ON b.id=$2
+      WHERE t.id=COALESCE($1,(SELECT "eventTaskId" FROM governance."GovernanceBatch" WHERE id=$2))`,
+    [taskId, batchId],
+  )).rows[0];
+  const unitNumber = typeof details?.unitKey === "string"
+    ? details.unitKey.match(/(\d+)$/)?.[1]
+    : undefined;
+  return {
+    eventName: details?.officialName as string | undefined,
+    batchLabel: unitNumber
+      ? `第${unitNumber}${details.unitType === "leg" ? "区" : "组"}`
+      : undefined,
+  };
+}
 export async function enqueueReport(
   c: { query: Pool["query"] },
   owner: { taskId?: string; batchId?: string },
@@ -112,21 +136,9 @@ export async function enqueueReport(
   payload: unknown,
 ) {
   // dedupeKey 让 worker 重试或进程重启时不会重复排队同一封通知。
-  const details = (await c.query(
-    `SELECT e."officialName", b."unitType", b."unitKey"
-       FROM governance."EventImportTask" t
-       LEFT JOIN public."CompetitionEdition" e ON e.id=t."inputManifest"->>'eventEditionId'
-       LEFT JOIN governance."GovernanceBatch" b ON b.id=$2
-      WHERE t.id=$1`,
-    [owner.taskId ?? (owner.batchId ? (await c.query('SELECT "eventTaskId" FROM governance."GovernanceBatch" WHERE id=$1', [owner.batchId])).rows[0]?.eventTaskId : null), owner.batchId ?? null],
-  )).rows[0];
-  const eventName = details?.officialName ?? "赛事";
-  const unitNumber = typeof details?.unitKey === "string"
-    ? details.unitKey.match(/(\d+)$/)?.[1]
-    : undefined;
-  const batchLabel = unitNumber
-    ? `第${unitNumber}${details.unitType === "leg" ? "区" : "组"}`
-    : undefined;
+  const identity = await loadNotificationIdentity(c, owner.taskId ?? null, owner.batchId ?? null);
+  const eventName = identity.eventName ?? "赛事";
+  const batchLabel = identity.batchLabel;
   const enrichedPayload = payload && typeof payload === "object"
     ? { ...(payload as Record<string, unknown>), ...(kind === "event_summary" ? { eventName } : { eventName, batchLabel }) }
     : payload;
@@ -283,19 +295,15 @@ export async function deliverNotifications(
     if (!row) break;
     try {
       const payload = row.payload as Record<string, unknown>;
-      const identity = (await pool.query(
-        `SELECT e."officialName", b."unitType", b."unitKey"
-           FROM governance."EventImportTask" t
-           LEFT JOIN public."CompetitionEdition" e ON e.id=t."inputManifest"->>'eventEditionId'
-           LEFT JOIN governance."GovernanceBatch" b ON b.id=$2
-          WHERE t.id=COALESCE($1,(SELECT "eventTaskId" FROM governance."GovernanceBatch" WHERE id=$2))`,
-        [row.eventTaskId ?? payload.taskId ?? null, row.batchId ?? null],
-      )).rows[0];
-      const number = typeof identity?.unitKey === "string" ? identity.unitKey.match(/(\d+)$/)?.[1] : undefined;
+      const identity = await loadNotificationIdentity(
+        pool,
+        (row.eventTaskId ?? payload.taskId ?? null) as string | null,
+        (row.batchId ?? null) as string | null,
+      );
       const p: Record<string, unknown> = {
         ...payload,
-        eventName: typeof payload.eventName === "string" ? payload.eventName : identity?.officialName ?? undefined,
-        batchLabel: typeof payload.batchLabel === "string" ? payload.batchLabel : number ? `第${number}${identity.unitType === "leg" ? "区" : "组"}` : undefined,
+        eventName: typeof payload.eventName === "string" ? payload.eventName : identity.eventName,
+        batchLabel: typeof payload.batchLabel === "string" ? payload.batchLabel : identity.batchLabel,
       };
       await transport({
         subject: row.kind === "event_summary"

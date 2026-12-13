@@ -8,7 +8,7 @@
 
 1. The competition, edition, Race records, and Source must already exist in the main site database. This service does not create event shells or call the legacy race-import writer.
 2. A task contains one or more explicit batches. Each batch specifies `unitType` (`leg`, `heat`, or `group`), `unitKey`, `sequence`, `raceSlug`, and source data.
-3. Deterministic rules handle explainable normalization and matching first. Remaining identity questions go through one lightweight whole-batch normalization pass, followed by budgeted research. A cross-check reviews organization and person decisions for contradictions. If independent organization evidence changes a mapping, only affected people are reassessed once; the graph does not loop.
+3. Deterministic rules handle explainable normalization and matching first. Remaining identity questions go through one lightweight whole-batch normalization pass, followed by gated research with bounded per-request retries. A cross-check reviews organization and person decisions for contradictions. If independent organization evidence changes a mapping, only affected people are reassessed once; the graph does not loop. DNS stays a result status (not proof of starting) and follows the same governance path as regular rows.
 4. Batches run sequentially within an event task. Serious unresolved findings are retained with their evidence and can trigger an alert; they are never silently converted into confirmed identities. Other unresolved findings do not block valid rows from being processed.
 5. `dry_run` creates a plan and report without writing business tables. After reviewing the plan, submit an `apply` task with a new `requestKey`. Apply uses separate read/write database connections and controlled transactions.
 
@@ -38,7 +38,7 @@ Set these variables before running the governance CLI:
 - `GOVERNANCE_PAYLOAD_DIR`: absolute path for durable raw batch payloads.
 - `GOVERNANCE_WRITE_ENABLED`: set `true` in the server’s `.env.governance` for apply writes, or `false` to pause apply tasks while allowing dry runs. Deployments preserve and verify this setting.
 - `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `GOVERNANCE_RESEARCH_MODEL`: optional explicit research-model configuration. Rules still run without a model; serious questions requiring research remain unresolved.
-- `GOVERNANCE_RESEARCH_REQUESTS`, `GOVERNANCE_RESEARCH_TIMEOUT_MS`: per-batch research request budget and timeout.
+- `GOVERNANCE_RESEARCH_TIMEOUT_MS`: per-request research timeout (logical research requests are unbounded per batch, with up to 3 attempts per request).
 - `GOVERNANCE_MAIL_ENABLED`, `MAIL_CONFIG`: explicit mail-worker switch and SMTP/Resend configuration.
 
 See [`deploy/governance-v2.env.example`](deploy/governance-v2.env.example) for the environment template. Never commit credentials or copy production connection strings into a development environment.

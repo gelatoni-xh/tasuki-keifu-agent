@@ -4,7 +4,6 @@ import { adaptRacePayload } from "./legacy-adapter.js";
 import { manifestSchema } from "./contracts.js";
 import { positiveInteger, nonNegative } from "./config.js";
 import { readFile } from "node:fs/promises";
-import { Pool } from "pg";
 import { PostgresSaver } from "@langchain/langgraph-checkpoint-postgres";
 import { GovernanceDB, createGovernancePool } from "./database.js";
 import { DirectoryPayloadStore } from "./storage.js";
@@ -18,6 +17,37 @@ import {
 
 async function main() {
   const [command, arg] = process.argv.slice(2);
+  if (command === "adapt") {
+    if (!arg) throw new Error("adapt requires an event spec JSON file");
+    const spec = JSON.parse(await readFile(arg, "utf8"));
+    const batches = await Promise.all(
+      spec.batches.map(
+        async (b: {
+          unitType: "leg" | "heat" | "group";
+          unitKey: string;
+          sequence: number;
+          payloadFile: string;
+        }) =>
+          adaptRacePayload(
+            JSON.parse(
+              await readFile(
+                path.resolve(path.dirname(arg), b.payloadFile),
+                "utf8",
+              ),
+            ),
+            {
+              unitType: b.unitType,
+              unitKey: b.unitKey,
+              sequence: b.sequence,
+            },
+          ),
+      ),
+    );
+    console.log(
+      JSON.stringify(manifestSchema.parse({ ...spec, batches }), null, 2),
+    );
+    return;
+  }
   const url = process.env.GOVERNANCE_DATABASE_URL;
   if (!url)
     throw new Error(
@@ -122,37 +152,6 @@ async function main() {
         "GOVERNANCE_PAYLOAD_DIR must name a persistent absolute directory",
       );
     const store = new DirectoryPayloadStore(directory);
-    if (command === "adapt") {
-      if (!arg) throw new Error("adapt requires an event spec JSON file");
-      const spec = JSON.parse(await readFile(arg, "utf8"));
-      const batches = await Promise.all(
-        spec.batches.map(
-          async (b: {
-            unitType: "leg" | "heat" | "group";
-            unitKey: string;
-            sequence: number;
-            payloadFile: string;
-          }) =>
-            adaptRacePayload(
-              JSON.parse(
-                await readFile(
-                  path.resolve(path.dirname(arg), b.payloadFile),
-                  "utf8",
-                ),
-              ),
-              {
-                unitType: b.unitType,
-                unitKey: b.unitKey,
-                sequence: b.sequence,
-              },
-            ),
-        ),
-      );
-      console.log(
-        JSON.stringify(manifestSchema.parse({ ...spec, batches }), null, 2),
-      );
-      return;
-    }
     if (command === "submit") {
       if (!arg) throw new Error("submit requires manifest file");
       console.log(
@@ -185,6 +184,8 @@ async function main() {
           logicalRequestBudget: "unlimited",
           maxResearchAttempts: 3,
         }));
+      const inputCostPerMillionUsd = nonNegative(process.env.GOVERNANCE_INPUT_COST_PER_MILLION_USD);
+      const outputCostPerMillionUsd = nonNegative(process.env.GOVERNANCE_OUTPUT_COST_PER_MILLION_USD);
       const runner = new EventRunner(db, store, saver, {
         tracer,
         writeEnabled: process.env.GOVERNANCE_WRITE_ENABLED === "true",
@@ -193,11 +194,11 @@ async function main() {
           baseUrl: process.env.OPENAI_BASE_URL,
           model: process.env.GOVERNANCE_RESEARCH_MODEL,
           timeoutMs: researchTimeoutMs,
-          inputCostPerMillionUsd: nonNegative(process.env.GOVERNANCE_INPUT_COST_PER_MILLION_USD),
-          outputCostPerMillionUsd: nonNegative(process.env.GOVERNANCE_OUTPUT_COST_PER_MILLION_USD),
+          inputCostPerMillionUsd,
+          outputCostPerMillionUsd,
         },
-        inputCostPerMillionUsd: nonNegative(process.env.GOVERNANCE_INPUT_COST_PER_MILLION_USD),
-        outputCostPerMillionUsd: nonNegative(process.env.GOVERNANCE_OUTPUT_COST_PER_MILLION_USD),
+        inputCostPerMillionUsd,
+        outputCostPerMillionUsd,
       });
       if (command === "worker" && !runner.options.writeEnabled)
         console.warn("GOVERNANCE_WRITE_ENABLED is false; apply tasks remain queued until writes are enabled");
@@ -226,7 +227,7 @@ async function main() {
       return;
     }
     throw new Error(
-      "Usage: tsx src/governance-v2/cli.ts health | setup-checkpoints | submit <manifest.json> | run [task-id] | work-once | status <id> | retry <id> | deliver",
+      "Usage: tsx src/governance-v2/cli.ts health | setup-checkpoints | cleanup-checkpoints | adapt <eventspec.json> | submit <manifest.json> | run [task-id] | work-once | worker | status <id> | retry <id> | deliver | mail-worker",
     );
   } finally {
     if (readPool !== pool) await readPool.end();

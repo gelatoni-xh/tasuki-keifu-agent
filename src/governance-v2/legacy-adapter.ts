@@ -3,6 +3,7 @@ import {
   type BatchInput,
   type OrgInput,
 } from "./contracts.js";
+import { isMembershipOrganizationType } from "./rules.js";
 
 // Legacy payload support is an input adapter, not historical Agent model compatibility.
 export function adaptRacePayload(
@@ -40,15 +41,7 @@ export function adaptRacePayload(
     const add = (key: string | undefined) => {
       if (!key || memberships.some((m) => m.organizationKey === key)) return;
       const type = organizations.get(key)?.type;
-      if (
-        [
-          "prefecture_representative",
-          "student_union_select",
-          "organizer",
-          "unknown",
-        ].includes(type ?? "unknown")
-      )
-        return;
+      if (!isMembershipOrganizationType(type)) return;
       memberships.push({
         organizationKey: key,
         type: ["university", "high_school", "junior_high_school"].includes(

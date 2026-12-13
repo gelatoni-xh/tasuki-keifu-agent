@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { Client } from "langsmith";
+import { RunTree } from "langsmith/run_trees";
+import { withRunTree } from "langsmith/traceable";
 import { LangChainTracer } from "@langchain/core/tracers/tracer_langchain";
 import type { BatchInput, Metrics, Plan } from "./contracts.js";
 import type { Researcher } from "./research.js";
@@ -52,13 +54,52 @@ export function createGovernanceTracer(env: NodeJS.ProcessEnv = process.env, cli
   const enqueue = (send: () => Promise<void>) => {
     pending = pending.then(send).catch(warn);
   };
-  const start = (name: string, runType: string, scope: Scope, parentId?: string,
-    extra: Record<string, unknown> = {}, startedAt = Date.now(), inputs: Record<string, unknown> = {}) => {
+  const start = (
+    name: string,
+    runType: string,
+    scope: Scope,
+    parentTree?: RunTree,
+    extra: Record<string, unknown> = {},
+    startedAt = Date.now(),
+    inputs: Record<string, unknown> = {},
+  ) => {
     const id = randomUUID();
-    enqueue(() => sink.createRun({ id, name, run_type: runType, project_name: project,
-      parent_run_id: parentId, inputs, extra: { metadata: { schema: "governance_v2_full_1", ...scope, ...extra } },
-      start_time: startedAt }));
-    return id;
+    const metadata = { schema: "governance_v2_full_1", ...scope, ...extra };
+    const tree = parentTree
+      ? parentTree.createChild({
+          id,
+          name,
+          run_type: runType,
+          inputs,
+          extra: { metadata },
+          start_time: startedAt,
+        })
+      : new RunTree({
+          id,
+          name,
+          run_type: runType,
+          project_name: project,
+          client: sink as Client,
+          inputs,
+          extra: { metadata },
+          start_time: startedAt,
+          tracingEnabled: true,
+        });
+    enqueue(() =>
+      sink.createRun({
+        id,
+        name,
+        run_type: runType,
+        project_name: project,
+        parent_run_id: parentTree?.id,
+        trace_id: tree.trace_id,
+        dotted_order: tree.dotted_order,
+        inputs,
+        extra: { metadata },
+        start_time: startedAt,
+      }),
+    );
+    return tree;
   };
   const end = (id: string, status: "succeeded" | "failed", data: Record<string, unknown> = {}, endedAt = Date.now()) => {
     enqueue(() => sink.updateRun(id, { end_time: endedAt, outputs: { status, ...data } }));
@@ -73,19 +114,28 @@ export function createGovernanceTracer(env: NodeJS.ProcessEnv = process.env, cli
       }
     },
     startAttempt(scope: Scope, input: BatchInput) {
-      const root = start("governance_batch_attempt", "chain", scope, undefined, {}, Date.now(), { input });
+      const rootTree = start("governance_batch_attempt", "chain", scope, undefined, {}, Date.now(), { input });
       return {
+        runId: rootTree.id,
+        withGraphContext<T>(fn: () => Promise<T>): Promise<T> {
+          try {
+            return withRunTree(rootTree, fn);
+          } catch {
+            warn();
+            return fn();
+          }
+        },
         research: ((inner: Researcher): Researcher => async (request, metrics) => {
           const before = metrics.researchCalls?.length ?? 0;
           const outcome = await inner(request, metrics);
           for (const call of metrics.researchCalls?.slice(before) ?? []) {
             const startedAt = call.startedAt ? Date.parse(call.startedAt) : Date.now();
             const startTime = Number.isFinite(startedAt) ? startedAt : Date.now();
-            const id = start("governance_research_request", "llm", scope, root, {
+            const child = start("governance_research_request", "llm", scope, rootTree, {
               kind: request.kind, model: call.model, attemptNo: call.attemptNo,
               networkEnabled: call.networkEnabled,
             }, startTime, { request });
-            end(id, call.stoppedReason ? "failed" : "succeeded", {
+            end(child.id, call.stoppedReason ? "failed" : "succeeded", {
               ...(call === metrics.researchCalls?.at(-1) ? { outcome } : {}),
               inputTokens: call.inputTokens, outputTokens: call.outputTokens,
               webSearchCalls: call.webSearchCalls ?? 0,
@@ -96,7 +146,7 @@ export function createGovernanceTracer(env: NodeJS.ProcessEnv = process.env, cli
           return outcome;
         }),
         end(status: "succeeded" | "failed", metrics?: Pick<Metrics, "llmCalls" | "networkCalls" | "inputTokens" | "outputTokens">, plan?: Plan) {
-          end(root, status, metrics ? { llmCalls: metrics.llmCalls, webSearchCalls: metrics.networkCalls,
+          end(rootTree.id, status, metrics ? { llmCalls: metrics.llmCalls, webSearchCalls: metrics.networkCalls,
             inputTokens: metrics.inputTokens, outputTokens: metrics.outputTokens, plan } : {});
         },
       };

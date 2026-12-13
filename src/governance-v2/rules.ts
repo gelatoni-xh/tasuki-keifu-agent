@@ -18,11 +18,21 @@ export const fingerprint = (value: unknown) =>
   createHash("sha256").update(canonicalJson(value)).digest("hex");
 export const stableId = (...parts: string[]) =>
   `gov_${fingerprint(parts).slice(0, 28)}`;
+export const KANJI_VARIANT_FROM =
+  "髙﨑邊邉齋斎廣澤櫻濱濵嶋嶌眞國學實壽榮關龍條澁塚𠮷德惠萬圓會彌藏鐵藝體黑增寬橫步瀨瀧";
+export const KANJI_VARIANT_TO =
+  "高崎辺辺斉斉広沢桜浜浜島島真国学実寿栄関竜条渋塚吉徳恵万円会弥蔵鉄芸体黒増寛横歩瀬滝";
+const kanjiVariantMap = new Map(
+  [...KANJI_VARIANT_FROM].map((ch, i) => [ch, [...KANJI_VARIANT_TO][i]]),
+);
 export const normalizeName = (s: string) =>
   s
     .normalize("NFKC")
     .replace(/[\s・･]/gu, "")
     .toLocaleLowerCase("ja");
+// 仅用于候选召回，避免异体字漏查；不放宽确定性自动匹配条件。
+export const normalizeSearchName = (s: string) =>
+  [...normalizeName(s)].map((ch) => kanjiVariantMap.get(ch) ?? ch).join("");
 export function normalizePersonDisplayNameJa(value: string) {
   const normalized = value.replace(/　/g, " ").replace(/\s+/gu, " ").trim();
   return /[\p{Script=Han}々]/u.test(normalized)
@@ -232,5 +242,5 @@ export function shouldUpdatePB(
 }
 
 export function isDnsRow(row: { notes?: string; mark?: string }): boolean {
-  return /\bDNS\b/i.test(`${row.mark ?? ""} ${row.notes ?? ""}`);
+  return /\bDNS\b|欠/u.test(`${row.mark ?? ""} ${row.notes ?? ""}`);
 }

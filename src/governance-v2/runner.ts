@@ -34,7 +34,35 @@ export type RunnerOptions = {
   inputCostPerMillionUsd?: number;
   outputCostPerMillionUsd?: number;
   tracer?: GovernanceTracer;
+  codeCommitSha?: string;
 };
+function resolveCodeCommitSha(override?: string): string | null {
+  const value = (override ?? process.env.GOVERNANCE_GIT_SHA ?? "").trim();
+  return value && value !== "unknown" ? value : null;
+}
+function resolveMappedPeople(
+  input: import("./contracts.js").BatchInput,
+  context: import("./contracts.js").Context,
+  fallbackByRow?: Record<string, string>,
+): Record<string, string> {
+  return Object.fromEntries(
+    input.rows
+      .map((row) => {
+        const sourceKey = row.sourceKey ?? `${input.raceSlug}:${row.key}`;
+        const mapped = context.sourceMappings.find(
+          (m) => m.entityType === "person" && m.sourceKey === sourceKey,
+        )?.personId;
+        const matches = context.people.filter(
+          (p) => normalizeName(p.displayNameJa) === normalizeName(row.name),
+        );
+        return [
+          row.key,
+          mapped ?? (matches.length === 1 ? matches[0].id : undefined) ?? fallbackByRow?.[row.key],
+        ];
+      })
+      .filter(([, id]) => !!id) as Array<[string, string]>,
+  );
+}
 export class EventRunner {
   constructor(
     readonly db: GovernanceDB,
@@ -83,6 +111,10 @@ export class EventRunner {
           [task.id, message],
         );
         const report = await this.summary(task, "failed", message, c);
+        await c.query(
+          'UPDATE governance."EventImportTask" SET summary=$2 WHERE id=$1',
+          [task.id, report],
+        );
         await enqueueReport(
           c,
           { taskId: task.id },
@@ -135,6 +167,15 @@ export class EventRunner {
     let fresh = false;
     for (let n = 0; n < (this.options.maxAttempts ?? 3); n++) {
       const attempt = await this.db.attempt(task, batch, fresh);
+      const commitSha = resolveCodeCommitSha(this.options.codeCommitSha);
+      if (commitSha) {
+        await this.db.fenced(task, (c) =>
+          c.query(
+            "UPDATE governance.\"BatchAttempt\" SET metrics=COALESCE(metrics,'{}'::jsonb)||jsonb_build_object('codeCommitSha',$2::text) WHERE id=$1",
+            [attempt.id, commitSha],
+          ),
+        );
+      }
       const trace = this.options.tracer?.startAttempt({
         taskId: task.id, batchId: batch.id, attemptId: attempt.id,
         graphThreadId: attempt.graphThreadId, mode: task.mode,
@@ -150,8 +191,8 @@ export class EventRunner {
           createResearcher({
             ...this.options.research,
             timeoutMs: this.options.research?.timeoutMs ?? 25000,
-            inputCostPerMillionUsd: this.options.inputCostPerMillionUsd,
-            outputCostPerMillionUsd: this.options.outputCostPerMillionUsd,
+            inputCostPerMillionUsd: this.options.inputCostPerMillionUsd ?? this.options.research?.inputCostPerMillionUsd,
+            outputCostPerMillionUsd: this.options.outputCostPerMillionUsd ?? this.options.research?.outputCostPerMillionUsd,
           }),
       )));
       const graphDeps = {
@@ -171,14 +212,17 @@ export class EventRunner {
       const graph = task.inputManifest.agentMode === "membership_only"
         ? buildMembershipGraph({ ...graphDeps, resolveOrganizations: true })
         : task.inputManifest.agentMode === "person_facts_only"
-          ? buildPersonFactsGraph({ ...graphDeps, checkpointer: this.saver })
+          ? buildPersonFactsGraph(graphDeps)
           : buildBatchGraph(graphDeps);
       const config = {
         configurable: { thread_id: attempt.graphThreadId },
         metadata: { taskId: task.id, batchId: batch.id, attemptId: attempt.id },
-        callbacks: this.options.tracer?.graphCallbacks(),
         recursionLimit: 100,
       };
+      const invokeGraph = (payload: unknown) =>
+        trace
+          ? trace.withGraphContext(() => graph.invoke(payload as never, config))
+          : graph.invoke(payload as never, config);
       try {
         // 有完整 checkpoint 时恢复已有状态；只有新 attempt 才提供初始输入。
         const snapshot = await graph.getState(config);
@@ -200,12 +244,7 @@ export class EventRunner {
             return [o.key, mapped ?? (fallback.length === 1 ? fallback[0].id : undefined)];
           }).filter(([, id]) => !!id) as Array<[string, string]>);
           const currentRaceMap = await this.db.currentRacePersonMap(input);
-          const personMap = Object.fromEntries(input.rows.map(row => {
-            const sourceKey = row.sourceKey ?? `${input.raceSlug}:${row.key}`;
-            const mapped = context.sourceMappings.find(m => m.entityType === "person" && m.sourceKey === sourceKey)?.personId;
-            const fallback = context.people.filter(p => normalizeName(p.displayNameJa) === normalizeName(row.name));
-            return [row.key, mapped ?? (fallback.length === 1 ? fallback[0].id : undefined) ?? currentRaceMap[row.key]];
-          }).filter(([, id]) => !!id) as Array<[string, string]>);
+          const personMap = resolveMappedPeople(input, context, currentRaceMap);
           // Legacy race payloads often mark every source organization as unknown.
           // Membership-only reruns must use the already normalized business type.
           const membershipInput = {
@@ -216,18 +255,13 @@ export class EventRunner {
             })),
           };
           const resolution: Resolution = { organizationMap, personMap, findings: [], changes: [], metrics: emptyMetrics() };
-          const result = await graph.invoke(snapshot.values?.batchId ? null : {
+          const result = await invokeGraph(snapshot.values?.batchId ? null : {
             batchId: batch.id, input: membershipInput, context, resolution, mode: task.mode,
-          }, config);
+          });
           plan = await buildMembershipOnlyPlan(batch.id, result.input, result.context, result.resolution, task.mode, research, result.membership);
         } else if (task.inputManifest.agentMode === "person_facts_only") {
           const context = await this.db.loadContext(task, input);
-          const personMap = Object.fromEntries(input.rows.map(row => {
-            const sourceKey = row.sourceKey ?? `${input.raceSlug}:${row.key}`;
-            const mapped = context.sourceMappings.find(m => m.entityType === "person" && m.sourceKey === sourceKey)?.personId;
-            const matches = context.people.filter(p => normalizeName(p.displayNameJa) === normalizeName(row.name));
-            return [row.key, mapped ?? (matches.length === 1 ? matches[0].id : undefined)];
-          }).filter(([, id]) => !!id) as Array<[string, string]>);
+          const personMap = resolveMappedPeople(input, context);
           const identityFindings = input.rows.filter(row => !personMap[row.key]).map(row => ({
             key: `person_facts_identity:${row.key}`,
             code: "identity_unresolved",
@@ -240,14 +274,13 @@ export class EventRunner {
             evidence: [{ sourceId: input.sourceId, sourceKey: row.sourceKey ?? `${input.raceSlug}:${row.key}`, url: row.sourceUrl }],
           }));
           const resolution: Resolution = { organizationMap: {}, personMap, findings: [], changes: [], metrics: emptyMetrics() };
-          const result = await graph.invoke(snapshot.values?.facts ? null : {
+          const result = await invokeGraph(snapshot.values?.facts ? null : {
             batchId: batch.id, input, context, resolution, mode: task.mode,
-          }, config);
+          });
           plan = buildPersonFactsOnlyPlan(batch.id, input, context, resolution, task.mode, result.facts, identityFindings);
         } else {
-          const result = await graph.invoke(
+          const result = await invokeGraph(
             snapshot.values?.batchId ? null : { batchId: batch.id, input, mode: task.mode },
-            config,
           );
           plan = result.plan;
         }
@@ -417,24 +450,12 @@ export class EventRunner {
         [task.id],
       )
     ).rows;
-    const observability = executions.reduce(
-      (acc, row) => {
-        const metrics = (row.metrics ?? {}) as Record<string, unknown>;
-        acc.llmCalls += Number(metrics.llmCalls ?? 0);
-        acc.networkCalls += Number(metrics.networkCalls ?? 0);
-        acc.ruleDecisions += Number(metrics.ruleDecisions ?? 0);
-        acc.inputTokens += Number(metrics.inputTokens ?? 0);
-        acc.outputTokens += Number(metrics.outputTokens ?? 0);
-        acc.estimatedCostUsd += Number(metrics.estimatedCostUsd ?? 0);
-        if (Number(metrics.llmCalls ?? 0) > 0 && metrics.costKnown !== true) acc.costKnown = false;
-        for (const model of Array.isArray(metrics.llmModels) ? metrics.llmModels : [])
-          if (typeof model === "string" && !acc.llmModels.includes(model)) acc.llmModels.push(model);
-        acc.agentExecutions++;
-        acc.agentDurationMs += Number(metrics.durationMs ?? 0);
-        return acc;
-      },
-      { llmRetryCount: 0, llmRetryExhaustedCount: 0, costKnown: true, llmCalls: 0, networkCalls: 0, ruleDecisions: 0, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, llmModels: [] as string[], agentExecutions: 0, agentDurationMs: 0, modelUsage: new Map<string, { calls: number; inputTokens: number; outputTokens: number }>() },
-    );
+    const observability = {
+      llmRetryCount: 0, llmRetryExhaustedCount: 0, costKnown: true, llmCalls: 0, networkCalls: 0,
+      ruleDecisions: 0, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0,
+      llmModels: [] as string[], agentExecutions: 0, agentDurationMs: 0,
+      modelUsage: new Map<string, { calls: number; inputTokens: number; outputTokens: number }>(),
+    };
     const addMetrics = (metrics: Record<string, unknown>) => {
       observability.llmCalls += Number(metrics.llmCalls ?? 0);
       observability.networkCalls += Number(metrics.networkCalls ?? 0);
@@ -446,6 +467,27 @@ export class EventRunner {
       for (const model of Array.isArray(metrics.llmModels) ? metrics.llmModels : [])
         if (typeof model === "string" && !observability.llmModels.includes(model)) observability.llmModels.push(model);
     };
+    const addResearchCalls = (metrics: Record<string, unknown>) => {
+      for (const call of Array.isArray(metrics.researchCalls) ? metrics.researchCalls : []) {
+        if (!call || typeof call !== "object") continue;
+        const item = call as Record<string, unknown>;
+        if (typeof item.model !== "string") continue;
+        if (Number(item.attemptNo ?? 1) > 1) observability.llmRetryCount++;
+        if (item.retryExhausted === true) observability.llmRetryExhaustedCount++;
+        const usage = observability.modelUsage.get(item.model) ?? { calls: 0, inputTokens: 0, outputTokens: 0 };
+        usage.calls++;
+        usage.inputTokens += Number(item.inputTokens ?? 0);
+        usage.outputTokens += Number(item.outputTokens ?? 0);
+        observability.modelUsage.set(item.model, usage);
+      }
+    };
+    for (const row of executions) {
+      const metrics = (row.metrics ?? {}) as Record<string, unknown>;
+      addMetrics(metrics);
+      addResearchCalls(metrics);
+      observability.agentExecutions++;
+      observability.agentDurationMs += Number(metrics.durationMs ?? 0);
+    }
     for (const row of failedAttempts) {
       const metrics = (row.metrics ?? {}) as Record<string, unknown>;
       const journal = metrics.modelJournal;
@@ -458,36 +500,10 @@ export class EventRunner {
         if (!entry || typeof entry !== "object") continue;
         const entryMetrics = (entry as { metrics?: unknown }).metrics;
         if (entryMetrics && typeof entryMetrics === "object") {
-          const metrics = entryMetrics as Record<string, unknown>;
-          addMetrics(metrics);
-          for (const call of Array.isArray(metrics.researchCalls) ? metrics.researchCalls : []) {
-            if (!call || typeof call !== "object") continue;
-            const item = call as Record<string, unknown>;
-            if (typeof item.model !== "string") continue;
-            if (Number(item.attemptNo ?? 1) > 1) observability.llmRetryCount++;
-            if (item.retryExhausted === true) observability.llmRetryExhaustedCount++;
-            const usage = observability.modelUsage.get(item.model) ?? { calls: 0, inputTokens: 0, outputTokens: 0 };
-            usage.calls++;
-            usage.inputTokens += Number(item.inputTokens ?? 0);
-            usage.outputTokens += Number(item.outputTokens ?? 0);
-            observability.modelUsage.set(item.model, usage);
-          }
+          const m = entryMetrics as Record<string, unknown>;
+          addMetrics(m);
+          addResearchCalls(m);
         }
-      }
-    }
-    for (const row of executions) {
-      const metrics = (row.metrics ?? {}) as Record<string, unknown>;
-      for (const call of Array.isArray(metrics.researchCalls) ? metrics.researchCalls : []) {
-        if (!call || typeof call !== "object") continue;
-        const item = call as Record<string, unknown>;
-        if (typeof item.model !== "string") continue;
-        if (Number(item.attemptNo ?? 1) > 1) observability.llmRetryCount++;
-        if (item.retryExhausted === true) observability.llmRetryExhaustedCount++;
-        const usage = observability.modelUsage.get(item.model) ?? { calls: 0, inputTokens: 0, outputTokens: 0 };
-        usage.calls++;
-        usage.inputTokens += Number(item.inputTokens ?? 0);
-        usage.outputTokens += Number(item.outputTokens ?? 0);
-        observability.modelUsage.set(item.model, usage);
       }
     }
     const createdAt = taskRow?.createdAt ? new Date(taskRow.createdAt).getTime() : 0;
@@ -508,6 +524,7 @@ export class EventRunner {
       failedRows: batches.filter((b) => b.status === "failed").reduce((n, b) => n + Number(b.recordCount ?? 0), 0),
       unresolvedDetails: findings,
       observability: {
+        codeCommitSha: resolveCodeCommitSha(this.options.codeCommitSha),
         llmCalls: observability.llmCalls,
         llmRetryCount: observability.llmRetryCount,
         llmRetryExhaustedCount: observability.llmRetryExhaustedCount,

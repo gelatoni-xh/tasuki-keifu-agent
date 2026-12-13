@@ -5,12 +5,12 @@ The explicitly selected route is CC Switch's `gpt pro` credential with
 credential merely because its profile selects the same model. Do not inherit the
 currently selected Codex group/model.
 
-`npm run governance:pro -- --check` validates the local credential locator and
+`python3 scripts/governance-pro.py --check` validates the local credential locator and
 prints only non-secret configuration. It makes no model call or database connection.
 The launcher reads the existing CC Switch store at runtime and passes the credential
 to the child process without creating a credential file.
 
-`npm run governance:pro -- <governance CLI arguments>` uses the ordinary governance
+`python3 scripts/governance-pro.py <governance CLI arguments>` uses the ordinary governance
 CLI, with its normal database, manifest, write and payload configuration. This is
 a local launcher; it does not configure or deploy the server worker. The ad hoc
 `pilot-nittai333-run.ts` launcher reads server-container configuration and does not

@@ -22,6 +22,7 @@ services:
       retries: 3
       start_period: 90s
   governance-mail:
+    profiles: [mail]
     image: tasuki-keifu-agent:latest
     command: ["npm", "run", "governance:event", "--", "mail-worker"]
     env_file: .env.governance

@@ -1,7 +1,15 @@
 import { japanRaceDate } from "./registration.js";
 import { randomUUID } from "node:crypto";
 import { Pool, types, type PoolClient } from "pg";
-import { basis, fingerprint, normalizeName } from "./rules.js";
+import {
+  basis,
+  fingerprint,
+  KANJI_VARIANT_FROM,
+  KANJI_VARIANT_TO,
+  normalizeName,
+  normalizeOrganizationName,
+  normalizeSearchName,
+} from "./rules.js";
 import {
   manifestSchema,
   RULE_VERSION,
@@ -254,9 +262,17 @@ export class GovernanceDB {
         'DELETE FROM governance."GovernanceFinding" WHERE "batchId"=$1 AND NOT ("findingKey"=ANY($2::text[]))',
         [plan.batchId, plan.findings.map((f) => f.key)],
       );
+      const findingAgent = (code: string) =>
+        code === "membership_organization_unresolved"
+          ? executionIds.membership_organizations ?? executionIds.membership
+          : code.startsWith("membership")
+            ? executionIds.membership
+            : code.startsWith("person_fact") || code === "insufficient_evidence"
+              ? executionIds.person_facts ?? executionIds.normalization
+              : executionIds.normalization;
       for (const f of plan.findings)
         await c.query(
-          'INSERT INTO governance."GovernanceFinding" (id,"batchId","findingKey","findingCode","subjectRef",severity,"resolutionStatus",reason,"detailsAndEvidence","agentExecutionId") VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT("batchId","findingKey") DO UPDATE SET "resolutionStatus"=EXCLUDED."resolutionStatus",reason=EXCLUDED.reason,"detailsAndEvidence"=EXCLUDED."detailsAndEvidence"',
+          'INSERT INTO governance."GovernanceFinding" (id,"batchId","findingKey","findingCode","subjectRef",severity,"resolutionStatus",reason,"detailsAndEvidence","agentExecutionId") VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT("batchId","findingKey") DO UPDATE SET "resolutionStatus"=EXCLUDED."resolutionStatus",reason=EXCLUDED.reason,"detailsAndEvidence"=EXCLUDED."detailsAndEvidence","agentExecutionId"=EXCLUDED."agentExecutionId"',
           [
             randomUUID(),
             plan.batchId,
@@ -267,9 +283,7 @@ export class GovernanceDB {
             f.status,
             f.reason,
             { evidence: f.evidence },
-            executionIds[
-              f.code.startsWith("membership") ? "membership" : "normalization"
-            ] ?? null,
+            findingAgent(f.code) ?? null,
           ],
         );
       for (const change of plan.changes)
@@ -341,17 +355,24 @@ export class GovernanceDB {
           ],
         )
       ).rows;
+      const sqlNormName = (expr: string) =>
+        `translate(lower(regexp_replace(normalize(${expr},NFKC),'[[:space:]・･]','','g')),$3,$4)`;
       const names = input.rows
         .flatMap((r) =>
           [r.name, r.kana, r.roman].filter((n): n is string => !!n),
         )
-        .map(normalizeName);
+        .map(normalizeSearchName);
       const peopleRows = (
         await c.query(
           `SELECT p.*, COALESCE((SELECT array_agg(n.value) FROM public."NameVariant" n WHERE n."personId"=p.id),'{}') AS aliases FROM public."Person" p
-        WHERE lower(regexp_replace(normalize(p."displayNameJa",NFKC),'[[:space:]・･]','','g'))=ANY($1::text[])
-        OR lower(regexp_replace(normalize(COALESCE(p."displayNameKana",''),NFKC),'[[:space:]・･]','','g'))=ANY($1::text[]) OR lower(regexp_replace(normalize(COALESCE(p."displayNameRoman",''),NFKC),'[[:space:]・･]','','g'))=ANY($1::text[]) OR p.id=ANY($2::text[]) OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."personId"=p.id AND lower(regexp_replace(normalize(n.value,NFKC),'[[:space:]・･]','','g'))=ANY($1::text[]))`,
-          [names, sourceMappings.map((m) => m.personId).filter(Boolean)],
+        WHERE ${sqlNormName('p."displayNameJa"')}=ANY($1::text[])
+        OR ${sqlNormName('COALESCE(p."displayNameKana",\'\')')}=ANY($1::text[]) OR ${sqlNormName('COALESCE(p."displayNameRoman",\'\')')}=ANY($1::text[]) OR p.id=ANY($2::text[]) OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."personId"=p.id AND ${sqlNormName("n.value")}=ANY($1::text[]))`,
+          [
+            names,
+            sourceMappings.map((m) => m.personId).filter(Boolean),
+            KANJI_VARIANT_FROM,
+            KANJI_VARIANT_TO,
+          ],
         )
       ).rows;
       const people: Person[] = peopleRows.map((p) => ({
@@ -412,11 +433,16 @@ export class GovernanceDB {
           sr."sourceEntityType" AS "entityType",sr."sourceUrl"
           FROM public."SourceReference" sr WHERE sr."personId"=p.id
           ORDER BY sr.id LIMIT 11) h WHERE p.id=ANY($1::text[])`, [people.map(p => p.id)])).rows;
-      const orgNames = input.organizations.map((o) => normalizeName(o.name));
+      const sqlOrgNorm = (expr: string) =>
+        `replace(regexp_replace(regexp_replace(lower(regexp_replace(normalize(${expr},NFKC),'[[:space:]・･]','','g')),'高等学校$','高校'),'大学$','大'),'付属','附属')`;
+      const orgNames = input.organizations.map((o) =>
+        normalizeOrganizationName(o.name),
+      );
+      const orgRawNames = input.organizations.map((o) => normalizeName(o.name));
       const orgRows = (
         await c.query(
-          `SELECT o.*, COALESCE((SELECT array_agg(n.value) FROM public."NameVariant" n WHERE n."organizationId"=o.id),'{}') AS aliases FROM public."Organization" o WHERE lower(regexp_replace(normalize(o."nameJa",NFKC),'[[:space:]・･]','','g'))=ANY($1::text[]) OR lower(regexp_replace(normalize(COALESCE(o."shortName",''),NFKC),'[[:space:]・･]','','g'))=ANY($1::text[]) OR LEFT(normalize(o."nameJa",NFKC),2)=ANY($3::text[]) OR o.slug=ANY($4::text[]) OR o.id=ANY($2::text[]) OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."organizationId"=o.id AND (lower(regexp_replace(normalize(n.value,NFKC),'[[:space:]・･]','','g'))=ANY($1::text[]) OR LEFT(normalize(n.value,NFKC),2)=ANY($3::text[])))
-          OR ($5::boolean AND EXISTS(SELECT 1 FROM unnest($1::text[]) label
+          `SELECT o.*, COALESCE((SELECT array_agg(n.value) FROM public."NameVariant" n WHERE n."organizationId"=o.id),'{}') AS aliases FROM public."Organization" o WHERE ${sqlOrgNorm('o."nameJa"')}=ANY($1::text[]) OR ${sqlOrgNorm('COALESCE(o."shortName",\'\')')}=ANY($1::text[]) OR LEFT(normalize(o."nameJa",NFKC),2)=ANY($3::text[]) OR o.slug=ANY($4::text[]) OR o.id=ANY($2::text[]) OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."organizationId"=o.id AND (${sqlOrgNorm("n.value")}=ANY($1::text[]) OR LEFT(normalize(n.value,NFKC),2)=ANY($3::text[])))
+          OR ($5::boolean AND EXISTS(SELECT 1 FROM unnest($6::text[]) label
             WHERE length(label)>=2 AND (strpos(lower(regexp_replace(normalize(o."nameJa",NFKC),'[[:space:]・･]','','g')),label)>0
               OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."organizationId"=o.id
                 AND strpos(lower(regexp_replace(normalize(n.value,NFKC),'[[:space:]・･]','','g')),label)>0))))`,
@@ -432,6 +458,7 @@ export class GovernanceDB {
             ),
             input.organizations.map((o) => o.slug).filter(Boolean),
             membershipOrganizations,
+            orgRawNames,
           ],
         )
       ).rows;

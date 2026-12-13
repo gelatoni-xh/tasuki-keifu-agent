@@ -27,6 +27,7 @@ import {
   normalizeName,
   normalizeOrganizationName,
   normalizePersonDisplayNameJa,
+  normalizeSearchName,
   isMembershipOrganizationType,
   shouldUpdatePB,
   stableId,
@@ -313,7 +314,7 @@ export async function normalizePeople(
       [p.displayNameJa, p.displayNameKana, ...(p.aliases ?? [])].filter((n): n is string => !!n).some((n) =>
         [row.name, row.kana, row.roman]
           .filter((v): v is string => !!v)
-          .some((v) => normalizeName(n) === normalizeName(v)),
+          .some((v) => normalizeSearchName(n) === normalizeSearchName(v)),
       ),
     );
     if (row.birthDate)
@@ -797,7 +798,6 @@ export function resolveMembershipRules(batchId: string, input: BatchInput, ctx: 
     ...ctx.organizations.map(o => [o.id, o.type] as const),
     ...input.organizations.map(o => [res.organizationMap[o.key], ctx.organizations.find(c => c.id === res.organizationMap[o.key])?.type ?? o.type] as const),
   ]);
-  const affected = new Set(work.affectedPersonIds);
   for (const row of input.rows) {
     if (membershipIdentityBlocked(row.key, res)) continue;
     // Membership-only reruns may lack the historical source mapping created by
@@ -935,7 +935,7 @@ export function resolveMembershipRules(batchId: string, input: BatchInput, ctx: 
   return work;
 }
 export function inferMembershipTimeline(state: MembershipWork, ctx: Context): MembershipWork {
-  const work = structuredClone(state), out = work.result;
+  const work = structuredClone(state);
   const affected = new Set(work.affectedPersonIds);
   // Revalidate every affected academic anchor before inferring adjacent stages,
   // independent of stored row order. Unsubstantiated legacy dates stay unknown.
@@ -1370,11 +1370,13 @@ export function buildPlan(
     .filter((id): id is string => !!id && id.startsWith("gov_")));
   const blockedSourceKeys = new Set(input.rows
     .filter(row => identityBlockedRows.has(row.key))
-    .map(row => row.sourceKey ?? `${input.raceSlug}:${row.key}`));
+    .flatMap(row => [row.sourceKey, `${input.raceSlug}:${row.key}`].filter((k): k is string => !!k)));
   const confirmedPersonIds = new Set(input.rows
     .filter(row => !identityBlockedRows.has(row.key))
     .map(row => res.personMap[row.key])
     .filter((id): id is string => !!id));
+  const isBlockedTempPerson = (id: string) =>
+    blockedTemporaryIds.has(id) && !confirmedPersonIds.has(id);
   const normalization: AgentResult = {
     agentKey: "normalization",
     skipped: false,
@@ -1430,16 +1432,28 @@ export function buildPlan(
     changes = [
       ...new Map(
         [...agents.flatMap((a) => a.changes), ...results, ...teams]
-          .filter(c => c.operation.kind !== "create_person" ||
-            !blockedTemporaryIds.has(c.operation.entity.id) || confirmedPersonIds.has(c.operation.entity.id))
+          .filter(c => c.operation.kind !== "create_person" || !isBlockedTempPerson(c.operation.entity.id))
           .filter(c => c.operation.kind !== "source_mapping" ||
-            c.operation.entityType !== "person" || !blockedSourceKeys.has(c.operation.sourceKey))
+            c.operation.entityType === "organization" ||
+            (!blockedSourceKeys.has(c.operation.sourceKey) && !isBlockedTempPerson(c.operation.targetId)))
+          .filter(c => c.operation.kind !== "name_variant" ||
+            c.operation.entityType !== "person" || !isBlockedTempPerson(c.operation.targetId))
           .map((c) => [
           c.key,
           c,
         ]),
       ).values(),
     ];
+  const plannedRepairs = changes.filter(
+    (c) =>
+      ![
+        "create_person",
+        "create_organization",
+        "source_mapping",
+        "race_result",
+        "team_result",
+      ].includes(c.operation.kind),
+  ).length;
   return {
     batchId,
     raceId: ctx.raceId,
@@ -1451,7 +1465,7 @@ export function buildPlan(
     findings: agents.flatMap((a) => a.findings),
     summary: {
       mode,
-      importedRows: mode === "apply" ? input.rows.length : 0,
+      importedRows: mode === "apply" ? results.length : 0,
       plannedRows: input.rows.length,
       changes: changes.filter(
         (c) =>
@@ -1459,35 +1473,18 @@ export function buildPlan(
             c.operation.kind,
           ),
       ).length,
-      repairs:
-        mode === "apply"
-          ? changes.filter(
-              (c) =>
-                ![
-                  "create_person",
-                  "create_organization",
-                  "source_mapping",
-                  "race_result",
-                  "team_result",
-                ].includes(c.operation.kind),
-            ).length
-          : 0,
-      plannedRepairs: changes.filter(
-        (c) =>
-          ![
-            "create_person",
-            "create_organization",
-            "source_mapping",
-            "race_result",
-            "team_result",
-          ].includes(c.operation.kind),
-      ).length,
+      repairs: mode === "apply" ? plannedRepairs : 0,
+      plannedRepairs,
       unresolved: agents
         .flatMap((a) => a.findings)
         .filter((f) => f.status === "unresolved").length,
       metrics: agents.map((a) => ({ agentKey: a.agentKey, ...a.metrics })),
     },
   };
+}
+
+function skippedAgent(agentKey: string): AgentResult {
+  return { agentKey, skipped: true, findings: [], changes: [], metrics: emptyMetrics() };
 }
 
 export async function buildMembershipOnlyPlan(
@@ -1500,9 +1497,6 @@ export async function buildMembershipOnlyPlan(
   result?: AgentResult,
 ): Promise<Plan> {
   const membership = result ?? await governMemberships(batchId, input, ctx, res, research);
-  const skipped = (agentKey: string): AgentResult => ({
-    agentKey, skipped: true, findings: [], changes: [], metrics: emptyMetrics(),
-  });
   const prerequisites: AgentResult = { agentKey: "membership_organizations", skipped: false,
     findings: res.findings, changes: res.changes, metrics: res.metrics };
   const agents = [prerequisites, membership];
@@ -1516,7 +1510,7 @@ export async function buildMembershipOnlyPlan(
     mode,
     changes,
     findings,
-    agents: [skipped("normalization"), ...agents, skipped("person_facts")],
+    agents: [skippedAgent("normalization"), ...agents, skippedAgent("person_facts")],
     summary: {
       mode,
       agentMode: "membership_only",
@@ -1535,19 +1529,16 @@ export function buildPersonFactsOnlyPlan(
   batchId: string,
   input: BatchInput,
   ctx: Context,
-  res: Resolution,
+  _res: Resolution,
   mode: Manifest["mode"],
   result: AgentResult,
   identityFindings: Finding[] = [],
 ): Plan {
   const findings = [...identityFindings, ...result.findings];
-  const skipped = (agentKey: string): AgentResult => ({
-    agentKey, skipped: true, findings: [], changes: [], metrics: emptyMetrics(),
-  });
   return {
     batchId, raceId: ctx.raceId, sourceId: input.sourceId, editionId: ctx.editionId,
     mode, changes: result.changes, findings,
-    agents: [skipped("normalization"), skipped("membership"), result],
+    agents: [skippedAgent("normalization"), skippedAgent("membership"), result],
     summary: {
       mode, agentMode: "person_facts_only", importedRows: 0, plannedRows: 0,
       changes: result.changes.length, repairs: mode === "apply" ? result.changes.length : 0,
