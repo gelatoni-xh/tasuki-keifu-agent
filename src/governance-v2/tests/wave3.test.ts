@@ -12,6 +12,7 @@ import {
   type BatchInput,
   type Context,
 } from "../contracts.js";
+import { buildCrossCheckInput } from "../cross-check-input.js";
 import { buildBatchGraph } from "../graph.js";
 import {
   chunkBatchRequests,
@@ -493,6 +494,143 @@ test("#23 batch chunking splits large lightBatch and crossCheck inputs without l
     ccChunks[1].organizations.map((o) => o.key),
     ["orgC"],
   );
+});
+
+test("buildCrossCheckInput scopes catalog to chunk rows/orgs so byte-based chunking packs cleanly without duplicating full batch", () => {
+  const batch = baseBatch();
+  const teamNames = [
+    "トヨタ自動車", "ヤクルト", "富士通", "旭化成",
+    "安川電機", "大塚製薬", "大阪ガス", "戸上電機製作所",
+    "ロジスティード", "コモディイイダ", "SUBARU", "NTN",
+  ];
+  const orgCount = teamNames.length;
+  batch.organizations = teamNames.map((name, i) => ({
+    key: `org:${i}`,
+    name,
+    type: "corporate_team" as const,
+  }));
+  batch.rows = Array.from({ length: orgCount }, (_, i) => ({
+    key: `row:${i}`,
+    name: `選手${String.fromCharCode(65 + i)}`,
+    organizationKey: `org:${i}`,
+    memberships: [],
+    pbs: [],
+  }));
+
+  const ctx = baseContext();
+  ctx.organizations = batch.organizations.map((o, i) => ({
+    id: `db-org-${i}`,
+    slug: `db-org-${i}`,
+    nameJa: o.name,
+    type: "corporate_team" as const,
+  }));
+  ctx.people = batch.rows.map((r, i) => ({
+    id: `db-person-${i}`,
+    slug: `db-person-${i}`,
+    displayNameJa: r.name,
+  }));
+  ctx.memberships = batch.rows.map((_, i) => ({
+    id: `mem-${i}`,
+    personId: `db-person-${i}`,
+    organizationId: `db-org-${i}`,
+    type: "affiliated" as const,
+    organizationType: "corporate_team" as const,
+    startBasis: "unknown" as const,
+    endBasis: "unknown" as const,
+    endState: "unknown" as const,
+  }));
+  // Add substantial per-person history so the full 12-org catalog exceeds maxBytes while each org stays small.
+  ctx.historicalResults = batch.rows.flatMap((_, i) =>
+    Array.from({ length: 10 }, (_, j) => ({
+      id: `res-${i}-${j}`,
+      personId: `db-person-${i}`,
+      organizationId: `db-org-${i}`,
+      organizationName: batch.organizations[i].name,
+      raceId: `race-${j}`,
+      raceSlug: `japanese-championships-10000m-${100 + j}-men-final`,
+      raceName: `第${100 + j}回大会 男子10000m 決勝`,
+      raceDate: `202${j % 6}-12-05`,
+      mark: "28:00.00",
+      isStarter: true,
+      sourceId: "s1",
+    })),
+  );
+  ctx.historicalReferences = batch.rows.flatMap((_, i) =>
+    Array.from({ length: 6 }, (_, j) => ({
+      id: `ref-${i}-${j}`,
+      personId: `db-person-${i}`,
+      sourceId: `src-${j}`,
+      sourceKey: `race-${j}:row:${i}`,
+      entityType: "governance_person_observation",
+      sourceUrl: `https://example.com/results/${j}#row-${i}`,
+    })),
+  );
+  ctx.sourceMappings = batch.rows.map((_, i) => ({
+    sourceId: "s1",
+    entityType: "person" as const,
+    sourceKey: `r1:row:${i}`,
+    personId: `db-person-${i}`,
+  }));
+
+  const state = initialNormalization();
+  state.requests["person_identity:row:5"] = {
+    kind: "person_identity",
+    subjectRef: "row:5",
+    question: "identity",
+    context: {},
+    allowedIds: ["db-person-5"],
+    providedEvidence: [{ sourceId: "s1" }],
+  };
+  const metrics = emptyMetrics();
+  metrics.normalizationWarnings = [
+    {
+      itemKey: "person_identity:row:5",
+      code: "person_match_missing_independent_evidence",
+      ignoredTargetId: "db-person-5",
+    },
+  ];
+  const resolution = {
+    organizationMap: Object.fromEntries(batch.organizations.map((o, i) => [o.key, `db-org-${i}`])),
+    personMap: Object.fromEntries(batch.rows.map((r, i) => [r.key, `db-person-${i}`])),
+    findings: [],
+    changes: [],
+    metrics,
+  };
+
+  const fullPayload = buildCrossCheckInput(batch, ctx, state, resolution);
+  const fullBytes = Buffer.byteLength(JSON.stringify(fullPayload), "utf8");
+  const maxBytes = Math.floor(fullBytes / 3);
+  const chunks = chunkCrossCheckBatchInputs(batch, ctx, state, resolution, { maxRows: 60, maxBytes });
+
+  // Without chunk scoping, every single org exceeded maxBytes and exploded to 12 chunks.
+  assert.ok(chunks.length >= 3 && chunks.length <= 5, `expected 3..5 chunks, got ${chunks.length}`);
+  assert.deepEqual(
+    chunks.flatMap((c) => c.rows.map((r) => r.key)).sort(),
+    batch.rows.map((r) => r.key).sort(),
+  );
+
+  let totalChunkBytes = 0;
+  let requestHits = 0;
+  let warningHits = 0;
+  for (const chunk of chunks) {
+    const scoped = buildCrossCheckInput(chunk, ctx, state, resolution);
+    const bytes = Buffer.byteLength(JSON.stringify(scoped), "utf8");
+    totalChunkBytes += bytes;
+    assert.ok(bytes <= maxBytes, `chunk bytes ${bytes} exceeded maxBytes ${maxBytes}`);
+    const expectedPeople = new Set(chunk.rows.map((r) => resolution.personMap[r.key]));
+    const expectedOrgs = new Set(chunk.organizations.map((o) => resolution.organizationMap[o.key]));
+    assert.deepEqual(new Set(scoped.catalog.people.map((p) => p.id)), expectedPeople);
+    assert.deepEqual(new Set(scoped.catalog.organizations.map((o) => o.id)), expectedOrgs);
+    const ownsRow5 = chunk.rows.some((r) => r.key === "row:5");
+    assert.equal(scoped.items.length, ownsRow5 ? 1 : 0);
+    assert.equal(scoped.validationWarnings.length, ownsRow5 ? 1 : 0);
+    requestHits += scoped.items.length;
+    warningHits += scoped.validationWarnings.length;
+  }
+  assert.equal(requestHits, 1);
+  assert.equal(warningHits, 1);
+  // Total serialized size across all chunks stays close to 1x full payload (not 12x).
+  assert.ok(totalChunkBytes < fullBytes * 1.5, `totalChunkBytes ${totalChunkBytes} too large vs fullBytes ${fullBytes}`);
 });
 
 test("#23 foreign-name Katakana↔Latin and kanji typo recall expand candidates without loosening strict auto-match", async () => {
