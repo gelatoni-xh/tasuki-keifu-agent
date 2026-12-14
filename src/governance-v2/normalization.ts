@@ -198,6 +198,7 @@ export async function projectNormalization(batchId: string, input: BatchInput, c
 }
 
 const MAX_SINGLE_RESEARCH_CHARS = 22_000;
+export const DEEP_PERSON_RESEARCH_MAX_CHARS = 14_000;
 
 function compactRequestContextForLlm(r: ResearchRequest): unknown {
   if (!r.context || typeof r.context !== "object" || Array.isArray(r.context)) return r.context;
@@ -313,13 +314,18 @@ export function boundPersonResearchRequest(
   const buildPruned = (count: number): ResearchRequest => {
     const kept = ranked.slice(0, count);
     const keptIds = new Set(kept.map((c) => c.id));
-    const omittedCount = ranked.length - kept.length;
+    const omitted = ranked.slice(count);
+    const omittedCount = omitted.length;
+    const allOmittedRatedLow =
+      assessments.length > 0 &&
+      omitted.every((c) => plausibilityById.get(c.id) === "low");
+    const truncationNote = allOmittedRatedLow
+      ? ` 注意：原候选共${ranked.length}名，已保留全部高/中相关候选（其余${omittedCount}名已在轻量层评估为低相关不同姓名）；只需核查所列候选，若均排除可正常判定distinct。`
+      : ` 注意：原候选共${ranked.length}名，已按相关度保留前${kept.length}名高优先级候选；未命中可返回unresolved，切勿仅因未列出全部低相关候选而误判distinct。`;
     return {
       ...compacted,
       allowedIds: kept.map((c) => c.id),
-      question:
-        compacted.question +
-        ` 注意：原候选共${ranked.length}名，已按相关度保留前${kept.length}名高优先级候选；未命中可返回unresolved，切勿仅因未列出全部低相关候选而误判distinct。`,
+      question: compacted.question + truncationNote,
       context: {
         ...ctx,
         candidates: kept,
@@ -336,6 +342,7 @@ export function boundPersonResearchRequest(
           totalCandidates: ranked.length,
           includedCandidates: kept.length,
           omittedLowPriorityCount: omittedCount,
+          ...(allOmittedRatedLow ? { allOmittedRatedLow: true } : {}),
         },
       },
     };
@@ -845,18 +852,82 @@ export async function deepResearch(state: NormalizationState, resolution: Resolu
         ? plausible.length ? "plausible_identity" : "low_identity_plausibility" : "legacy_candidate_count",
       candidateIds: plausible.map(a => a.candidateId) });
     if (!eligible) continue;
+    const rawContext = r.context as {
+      row?: { birthDate?: string };
+      candidates?: Array<{ id: string; birthDate?: string }>;
+      memberships?: Array<{ personId: string }>;
+      [key: string]: unknown;
+    };
+    const allCandidates = rawContext.candidates ?? [];
+    const assessments = decision?.personAssessments ?? [];
+    const focusIds = new Set<string>();
+    if (!crossConflict && assessments.length > 0 && allCandidates.length > 1) {
+      for (const a of assessments) {
+        if (a.samePersonPlausibility !== "low") focusIds.add(a.candidateId);
+      }
+      if (rawContext.row?.birthDate) {
+        for (const c of allCandidates) {
+          if (c.birthDate && c.birthDate !== rawContext.row.birthDate) {
+            focusIds.add(c.id);
+          }
+        }
+      }
+    }
+    const canDropLowCandidates =
+      focusIds.size > 0 && focusIds.size < allCandidates.length;
+    const scopedCandidates = canDropLowCandidates
+      ? allCandidates.filter((c) => focusIds.has(c.id))
+      : allCandidates;
+    const scopedIds = new Set(scopedCandidates.map((c) => c.id));
+    const droppedLowCount = allCandidates.length - scopedCandidates.length;
+    const scopedContext: Record<string, unknown> = {
+      ...rawContext,
+      candidates: scopedCandidates,
+      ...(Array.isArray(rawContext.memberships)
+        ? {
+            memberships: canDropLowCandidates
+              ? rawContext.memberships.filter((m) => scopedIds.has(m.personId))
+              : rawContext.memberships,
+          }
+        : {}),
+      lightAssessment: {
+        reason: answer?.reason,
+        assessments: canDropLowCandidates
+          ? assessments.filter((a) => scopedIds.has(a.candidateId))
+          : assessments,
+      },
+      ...(canDropLowCandidates
+        ? {
+            candidateTruncation: {
+              totalCandidates: allCandidates.length,
+              includedCandidates: scopedCandidates.length,
+              omittedLowPriorityCount: droppedLowCount,
+              allOmittedRatedLow: true,
+            },
+          }
+        : {}),
+    };
+    const deepQuestion =
+      r.question +
+      " 核查轻量层指出的具体同人疑点（包括同音异字、可能OCR/误录）；lightAssessment只是待验证假设，不是独立证据。根据可靠来源确认同人、不同人或仍待确认，不得仅凭姓名相似或轻量等级下结论。若独立官方来源分别证实来源选手与存量候选具有不同的正式汉字姓名且所属学校/学段时间线互不相容（例如同期分别在大学与高中就读），即使缺少出生日期字段，也应判定为 distinct，不必因无生日字段而维持 unresolved。" +
+      (canDropLowCandidates
+        ? ` 注意：原候选共${allCandidates.length}名，已保留全部高/中相关候选（其余${droppedLowCount}名已在轻量层评估为低相关不同姓名）；只需核查所列候选，若均排除可正常判定distinct。`
+        : "");
     eligibleEntries.push({
       r,
       decision,
-      request: boundPersonResearchRequest({
-        ...r,
-        question: r.question + " 核查轻量层指出的具体同人疑点（包括同音异字、可能OCR/误录）；lightAssessment只是待验证假设，不是独立证据。根据可靠来源确认同人、不同人或仍待确认，不得仅凭姓名相似或轻量等级下结论。",
-        context: {
-          ...(r.context as Record<string, unknown>),
-          lightAssessment: { reason: answer?.reason, assessments: decision?.personAssessments ?? [] },
+      request: boundPersonResearchRequest(
+        {
+          ...r,
+          allowedIds: canDropLowCandidates
+            ? r.allowedIds.filter((id) => scopedIds.has(id))
+            : r.allowedIds,
+          question: deepQuestion,
+          context: scopedContext,
+          allowNetwork: true,
         },
-        allowNetwork: true,
-      }),
+        DEEP_PERSON_RESEARCH_MAX_CHARS,
+      ),
     });
   }
   const outcomes = await mapWithConcurrency(eligibleEntries, concurrency, async ({ request }) =>

@@ -1397,3 +1397,134 @@ test("dedupe_membership merges duplicate memberships cleanly in dry-run and appl
     0,
   );
 });
+
+test("executeResolutionFile supports create_person and maps resolve_finding ignored to informational in Postgres", async () => {
+  const taskId = await db.submit(
+    {
+      version: CONTRACT_VERSION,
+      requestKey: "resolve-create-person-it",
+      eventEditionId: "ed",
+      mode: "apply",
+      agentMode: "full",
+      batches: [
+        {
+          unitType: "group",
+          unitKey: "g-cp",
+          sequence: 0,
+          sourceId: "s",
+          raceSlug: "race-slug",
+          sourcePayload: {},
+          organizations: [{ key: "o", name: "須磨学園高", type: "high_school" }],
+          rows: [{ key: "bib-28", name: "山田 遼翔", organizationKey: "o", memberships: [], pbs: [] }],
+          teams: [],
+        },
+      ],
+    },
+    store,
+  );
+  const batchId = (
+    await pool.query(`SELECT id FROM governance."GovernanceBatch" WHERE "eventTaskId"=$1`, [taskId])
+  ).rows[0].id as string;
+  await pool.query(
+    `UPDATE governance."GovernanceBatch" SET status='completed_with_unresolved', summary='{"unresolved":2}'::jsonb WHERE id=$1`,
+    [batchId],
+  );
+  await pool.query(
+    `UPDATE governance."EventImportTask" SET status='completed_with_unresolved', summary='{"unresolved":2,"unresolvedDetails":[],"observability":{"unresolvedFindings":2}}'::jsonb WHERE id=$1`,
+    [taskId],
+  );
+  const f1 = "11111111-1111-4111-8111-111111111128";
+  const f2 = "22222222-2222-4222-8222-222222222299";
+  await pool.query(
+    `INSERT INTO governance."GovernanceFinding" (id,"batchId","findingKey","findingCode","subjectRef",severity,"resolutionStatus",reason,"detailsAndEvidence")
+     VALUES ($1,$2,'person:bib-28','identity_unresolved','bib-28','warning','unresolved','待核查','{}'::jsonb),
+            ($3,$2,'person:dup-note','identity_unresolved','bib-99','warning','unresolved','重复记录','{}'::jsonb)`,
+    [f1, batchId, f2],
+  );
+
+  const payload = {
+    version: "governance-resolution/1" as const,
+    actorId: "test-reviewer",
+    decisions: [
+      {
+        kind: "create_person" as const,
+        displayNameJa: "山田 遼翔",
+        displayNameKana: "ヤマダ ハルト",
+        registeredPrefecture: "兵庫",
+        addNameVariants: ["山田遼翔"],
+        sourceId: "s",
+        sourceMappingKey: "kokuspo80:bib-28",
+        sourceUrl: "https://example.org/kokuspo80",
+        reason: "人工复核确认须磨学园山田辽翔为新人物",
+        evidence: [{ url: "https://example.org/kokuspo80", quote: "山田 遼翔 須磨学園高" }],
+        findingIds: [f1],
+      },
+      {
+        kind: "resolve_finding" as const,
+        findingIds: [f2],
+        resolutionStatus: "ignored" as const,
+        reason: "重复记录已由主任务追踪",
+        evidence: [],
+      },
+    ],
+  };
+
+  const dry = await executeResolutionFile(db, payload, { apply: false, writeEnabled: false });
+  assert.equal(dry.mode, "dry_run");
+  assert.equal(dry.resolvedFindingCount, 2);
+  const createdPersonId = dry.operations[0].details.personId as string;
+  assert.equal(
+    (await pool.query(`SELECT count(*)::int n FROM public."Person" WHERE id=$1`, [createdPersonId])).rows[0].n,
+    0,
+    "dry-run must roll back created Person",
+  );
+
+  const applied = await executeResolutionFile(db, payload, { apply: true, writeEnabled: true });
+  assert.equal(applied.mode, "apply");
+  assert.equal(applied.resolvedFindingCount, 2);
+  assert.deepEqual(applied.cacheScopesInvalidated, ["player-detail", "competition-detail"]);
+
+  const personRow = (
+    await pool.query(
+      `SELECT id,"displayNameJa","displayNameJaSearch","displayNameKana","registeredPrefecture" FROM public."Person" WHERE id=$1`,
+      [createdPersonId],
+    )
+  ).rows[0];
+  assert.equal(personRow.displayNameJa, "山田遼翔");
+  assert.equal(personRow.displayNameJaSearch, "山田遼翔");
+  assert.equal(personRow.displayNameKana, "ヤマダ ハルト");
+  assert.equal(personRow.registeredPrefecture, "兵庫");
+
+  const refRow = (
+    await pool.query(
+      `SELECT "personId","sourceUrl" FROM public."SourceReference" WHERE "sourceId"='s' AND "sourceEntityType"='person' AND "sourceEntityKey"='kokuspo80:bib-28'`,
+    )
+  ).rows[0];
+  assert.equal(refRow.personId, createdPersonId);
+  assert.equal(refRow.sourceUrl, "https://example.org/kokuspo80");
+
+  const findingRows = (
+    await pool.query(
+      `SELECT id,"resolutionStatus","detailsAndEvidence" FROM governance."GovernanceFinding" WHERE id=ANY($1::uuid[])`,
+      [[f1, f2]],
+    )
+  ).rows;
+  assert.equal(findingRows.find((r) => r.id === f1)?.resolutionStatus, "resolved");
+  assert.equal(findingRows.find((r) => r.id === f2)?.resolutionStatus, "informational");
+  assert.equal(
+    findingRows.find((r) => r.id === f2)?.detailsAndEvidence?.manualResolution?.status,
+    "ignored",
+  );
+
+  const taskRow = (
+    await pool.query(`SELECT status, summary FROM governance."EventImportTask" WHERE id=$1`, [taskId])
+  ).rows[0];
+  assert.equal(taskRow.status, "completed");
+  assert.equal(taskRow.summary.unresolved, 0);
+
+  // Re-running create_person with same sourceMappingKey must reject to prevent duplicates:
+  await assert.rejects(
+    () => executeResolutionFile(db, { ...payload, decisions: [payload.decisions[0]] }, { apply: true, writeEnabled: true }),
+    /SourceReference already mapped/,
+  );
+});

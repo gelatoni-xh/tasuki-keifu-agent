@@ -20,6 +20,7 @@ import {
   chunkBatchRequests,
   chunkCrossCheckBatchInputs,
   crossCheck,
+  DEEP_PERSON_RESEARCH_MAX_CHARS,
   deepResearch,
   initialNormalization,
   lightBatch,
@@ -1117,4 +1118,139 @@ test("boundPersonResearchRequest and boundOrganizationResearchRequest compact bl
   });
   assert.ok(JSON.stringify(boundedOrg).length <= 22_000);
   assert.equal(boundedOrg.allowedIds[0], "o-180", "exact normalized org match must rank #1");
+});
+
+test("deepResearch drops low-plausibility candidates to reserve headroom for footprints and clarifies distinct rule", async () => {
+  const candidates = Array.from({ length: 21 }, (_, i) => ({
+    id: `fujita-${i}`,
+    slug: `fujita-${i}`,
+    displayNameJa: i === 0 ? "藤田悠舜" : i === 1 ? "藤田悠聖" : `藤田候補${i}`,
+    displayNameKana: i === 0 ? "フジタ ユウシュン" : i === 1 ? "フジタ ユウセイ" : `フジタ コウホ${i}`,
+  }));
+  const memberships = candidates.map((c, i) => ({
+    id: `m-${i}`,
+    personId: c.id,
+    organizationId: `org-${i}`,
+    organizationType: "university" as const,
+    type: "enrolled" as const,
+    startBasis: "inferred" as const,
+    endBasis: "inferred" as const,
+    endState: "ongoing" as const,
+  }));
+  const assessments = candidates.map((c, i) => ({
+    candidateId: c.id,
+    nameRelation: i < 2 ? ("possible_transcription" as const) : ("different" as const),
+    samePersonPlausibility: i < 2 ? ("medium" as const) : ("low" as const),
+    reason: `轻量评估说明-${i}-${"理由".repeat(25)}`,
+  }));
+  let seenReq: ResearchRequest | undefined;
+  const mockResearch: Researcher = async (req) => {
+    seenReq = req;
+    return {
+      answer: {
+        verdict: "distinct",
+        targetId: null,
+        duplicateIds: [],
+        reason: "独立官方记录证实藤田悠（东海大）与藤田悠舜（中央大）、藤田悠圣（上武大）为不同选手。",
+        evidence: [{ url: "https://example.org/tokai", quote: "藤田 悠 東海大" }],
+        corrections: [],
+        split: null,
+      },
+      evidence: [{ url: "https://example.org/tokai", quote: "藤田 悠 東海大" }],
+    };
+  };
+  const state = {
+    requests: {
+      "person_identity:bib-438": {
+        kind: "person_identity" as const,
+        subjectRef: "bib-438",
+        question: "确认同人或不同人",
+        allowedIds: candidates.map((c) => c.id),
+        allowNetwork: false,
+        context: {
+          row: { key: "bib-438", name: "藤田 悠", roman: "FUJITA Yu", organizationKey: "org:tokai", memberships: [], pbs: [] },
+          affiliation: { source: { key: "org:tokai", name: "東海大", type: "university" }, organizationId: "org-tokai" },
+          candidates,
+          memberships,
+        },
+      },
+    },
+    decisions: {
+      "person_identity:bib-438": {
+        answer: {
+          verdict: "unresolved" as const,
+          targetId: null,
+          duplicateIds: [],
+          reason: "需进一步核查",
+          evidence: [],
+          corrections: [],
+          split: null,
+        },
+        personAssessments: assessments,
+        evidence: [],
+      },
+    },
+    issues: [],
+    organizationOverrides: {},
+    affectedPersonKeys: [],
+  };
+  const resolution = {
+    organizationMap: {},
+    personMap: {},
+    changes: [],
+    findings: [],
+    metrics: emptyMetrics(),
+  };
+  const next = await deepResearch(state, resolution, mockResearch, 1);
+  assert.ok(seenReq, "deepResearch should invoke researcher");
+  assert.deepEqual(seenReq!.allowedIds, ["fujita-0", "fujita-1"], "only medium/high plausible candidates should be forwarded");
+  assert.ok(
+    JSON.stringify(seenReq!).length <= DEEP_PERSON_RESEARCH_MAX_CHARS,
+    `bounded deep research request must stay <= ${DEEP_PERSON_RESEARCH_MAX_CHARS} chars to leave headroom for footprints`,
+  );
+  assert.match(seenReq!.question, /其余19名已在轻量层评估为低相关不同姓名/);
+  assert.match(seenReq!.question, /即使缺少出生日期字段，也应判定为 distinct/);
+  assert.equal(next.decisions["person_identity:bib-438"]?.answer?.verdict, "distinct");
+});
+
+test("resolutionFileSchema validates create_person and informational/ignored resolve_finding statuses", () => {
+  const parsed = resolutionFileSchema.parse({
+    version: "governance-resolution/1",
+    decisions: [
+      {
+        kind: "create_person",
+        displayNameJa: "山田 遼翔",
+        displayNameKana: "ヤマダ ハルト",
+        registeredPrefecture: "兵庫",
+        sourceId: "source-kokuspo-80-jaaf",
+        sourceMappingKey: "kokuspo80:bib-28",
+        sourceUrl: "https://example.org/kokuspo80",
+        reason: "确认须磨学园1年山田辽翔与早大同山田遥大为不同选手，新建人物档案",
+        evidence: [{ url: "https://example.org/kokuspo80", quote: "山田 遼翔 須磨学園高" }],
+        findingIds: ["11111111-1111-4111-8111-111111111111"],
+      },
+      {
+        kind: "resolve_finding",
+        findingIds: ["22222222-2222-4222-8222-222222222222"],
+        resolutionStatus: "informational",
+        reason: "标记为参考记录",
+      },
+    ],
+  });
+  assert.equal(parsed.decisions.length, 2);
+
+  assert.throws(() =>
+    resolutionFileSchema.parse({
+      version: "governance-resolution/1",
+      decisions: [
+        {
+          kind: "create_person",
+          displayNameJa: "藤田 悠",
+          sourceMappingKey: "missing-source-id",
+          reason: "缺 sourceId",
+          evidence: [{ quote: "x" }],
+        },
+      ],
+    }),
+  );
 });

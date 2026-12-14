@@ -686,3 +686,75 @@ test("multi-message tool-use responses ignore intermediate commentary messages w
     assert.equal(m2.llmCalls, 1);
   } finally { globalThis.fetch = original; }
 });
+
+test("withBusinessResearchContext includes organizationNameSnapshot and bounds huge footprints under 24KB while keeping full merge collision validation", async () => {
+  const manyResults = Array.from({ length: 80 }, (_, i) => ({
+    id: `rr-${i}`,
+    entityId: i < 40 ? "p-high" : "p-low",
+    raceId: i === 0 || i === 40 ? "shared-race" : `race-${i}`,
+    organizationId: null,
+    organizationNameSnapshot: i < 40 ? "早大同" : "秋田工業高校",
+    gradeAtRace: null,
+  }));
+  const manyRefs = Array.from({ length: 80 }, (_, i) => ({
+    id: `sr-${i}`,
+    entityId: i < 40 ? "p-high" : "p-low",
+    sourceId: "source-very-long-name-for-testing-bounds",
+    sourceEntityType: "person",
+    sourceEntityKey: `event:2026:very-long-row-key-identifier-number-${i}`,
+  }));
+  const manyMemberships = Array.from({ length: 40 }, (_, i) => ({
+    id: `mem-${i}`,
+    personId: i < 20 ? "p-high" : "p-low",
+    organizationId: `org-${i}`,
+    type: "enrolled",
+    startDate: null,
+    endDate: null,
+  }));
+  const db = {
+    readPool: {
+      query: async (sql: string) => {
+        if (sql.includes('"RaceResult"')) {
+          assert.match(sql, /"organizationNameSnapshot"/);
+          return { rows: manyResults };
+        }
+        if (sql.includes('"SourceReference"')) return { rows: manyRefs };
+        if (sql.includes('"Membership"')) return { rows: manyMemberships };
+        return { rows: [] };
+      },
+    },
+  } as unknown as GovernanceDB;
+
+  let captured: unknown;
+  const wrapped = withBusinessResearchContext(db, async (req) => {
+    captured = req;
+    return {
+      answer: {
+        ...answer,
+        verdict: "merge",
+        targetId: "p-high",
+        duplicateIds: ["p-low"],
+      } as const,
+      evidence: [{ url: "https://example.org/official", quote: "同人" }],
+    };
+  });
+
+  const baseReq = {
+    ...request,
+    allowedIds: ["p-high", "p-low"],
+    context: {
+      padding: "x".repeat(6000),
+      row: { key: "bib-28", name: "山田 遼翔" },
+    },
+  };
+  const outcome = await wrapped(baseReq, emptyMetrics());
+  assert.ok(captured, "inner researcher should be invoked");
+  const wireLen = JSON.stringify(captured).length;
+  assert.ok(wireLen <= 23_500, `enriched request must fit under 23.5KB (got ${wireLen})`);
+  const ctx = (captured as { context: { footprints: { raceResults: Array<Record<string, unknown>>; truncated?: boolean } } }).context;
+  assert.equal(ctx.footprints.truncated, true);
+  assert.equal(ctx.footprints.raceResults[0].organizationNameSnapshot, "早大同");
+  assert.equal("gradeAtRace" in ctx.footprints.raceResults[0], false, "null fields should be stripped");
+  // Even though footprints sent to LLM were capped, merge collision check still sees all 80 rows (rr-0 and rr-40 share shared-race):
+  assert.equal(outcome.stopReason, "merge_requires_resolving_overlapping_results");
+});
