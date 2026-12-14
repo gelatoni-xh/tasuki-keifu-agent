@@ -221,9 +221,11 @@ export class EventRunner {
         : task.inputManifest.agentMode === "person_facts_only"
           ? buildPersonFactsGraph(graphDeps)
           : buildBatchGraph(graphDeps);
+      const callbacks = this.options.tracer?.graphCallbacks();
       const config = {
         configurable: { thread_id: attempt.graphThreadId },
         metadata: { taskId: task.id, batchId: batch.id, attemptId: attempt.id },
+        ...(callbacks?.length ? { callbacks } : {}),
         recursionLimit: 100,
       };
       const invokeGraph = (payload: unknown) =>
@@ -325,6 +327,7 @@ export class EventRunner {
               },
             );
         });
+        await this.cleanupSucceededCheckpoint(attempt.graphThreadId);
         trace?.end("succeeded", {
           llmCalls: plan.agents.reduce((n, a) => n + a.metrics.llmCalls, 0),
           networkCalls: plan.agents.reduce((n, a) => n + a.metrics.networkCalls, 0),
@@ -365,12 +368,29 @@ export class EventRunner {
       }
     }
   }
-  private async finalizeCommittedBatch(task: Task, batchId: string) {
-    await this.db.fenced(task, async (c) => {
-      await c.query(
-        'UPDATE governance."BatchAttempt" SET status=\'succeeded\',"endedAt"=COALESCE("endedAt",clock_timestamp()) WHERE "batchId"=$1 AND "attemptNo"=(SELECT MAX("attemptNo") FROM governance."BatchAttempt" WHERE "batchId"=$1)',
-        [batchId],
+  private async cleanupSucceededCheckpoint(threadId: string) {
+    // 批次已成功落库后断点不再需要恢复，立即释放 governance_checkpoint 存储；
+    // 失败或运行中的断点保持原样用于重试与崩溃恢复。
+    try {
+      await this.saver.deleteThread(threadId);
+    } catch (error) {
+      console.warn(
+        JSON.stringify({
+          event: "governance_checkpoint_delete_failed",
+          threadId,
+          error: error instanceof Error ? error.message : "unknown_error",
+        }),
       );
+    }
+  }
+  private async finalizeCommittedBatch(task: Task, batchId: string) {
+    const threadId = await this.db.fenced(task, async (c) => {
+      const updated = (
+        await c.query(
+          'UPDATE governance."BatchAttempt" SET status=\'succeeded\',"endedAt"=COALESCE("endedAt",clock_timestamp()) WHERE "batchId"=$1 AND "attemptNo"=(SELECT MAX("attemptNo") FROM governance."BatchAttempt" WHERE "batchId"=$1) RETURNING "graphThreadId"',
+          [batchId],
+        )
+      ).rows[0];
       const findings = (
         await c.query(
           'SELECT reason,"subjectRef","findingCode" AS code FROM governance."GovernanceFinding" WHERE "batchId"=$1 AND "resolutionStatus"=\'unresolved\' AND severity=\'serious\'',
@@ -385,7 +405,9 @@ export class EventRunner {
           `batch:${batchId}:unresolved`,
           { taskId: task.id, batchId, unresolved: findings },
         );
+      return updated?.graphThreadId as string | undefined;
     });
+    if (threadId) await this.cleanupSucceededCheckpoint(threadId);
   }
   private async summary(
     task: Task,

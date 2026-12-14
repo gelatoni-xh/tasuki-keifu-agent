@@ -15,8 +15,11 @@ import {
 import { buildCrossCheckInput } from "../cross-check-input.js";
 import { buildBatchGraph } from "../graph.js";
 import {
+  boundOrganizationResearchRequest,
+  boundPersonResearchRequest,
   chunkBatchRequests,
   chunkCrossCheckBatchInputs,
+  crossCheck,
   deepResearch,
   initialNormalization,
   lightBatch,
@@ -851,4 +854,267 @@ test("school abbreviation recall surfaces Japanese university/high-school candid
   assert.equal(created.operation.entity.displayNameKana, "シンニュウ タロウ");
   assert.equal(created.operation.entity.displayNameRoman, "SHINNYU Taro");
   assert.equal(created.operation.entity.birthDate, "2007-04-10");
+});
+
+test("buildCrossCheckInput compacts raw fields, omits uncontested history, and crossCheck skips clean multi-chunks", async () => {
+  const batch = baseBatch();
+  batch.organizations = Array.from({ length: 8 }, (_, i) => ({
+    key: `org:${i}`,
+    name: `テスト大学${i}`,
+    type: "university" as const,
+  }));
+  batch.rows = Array.from({ length: 16 }, (_, i) => ({
+    key: `row:${i}`,
+    name: `選手${i}`,
+    organizationKey: `org:${Math.floor(i / 2)}`,
+    memberships: [{ organizationKey: `org:${Math.floor(i / 2)}`, type: "enrolled" as const, endState: "unknown" as const }],
+    pbs: [{ discipline: "m10000", mark: "29:00.00" }],
+    mark: "29:10.00",
+    rank: i + 1,
+  }));
+  const hugeObservations = Array.from({ length: 25 }, (_, j) => ({
+    rowKey: `old-row-${j}`,
+    raceDate: `2025-10-${String((j % 28) + 1).padStart(2, "0")}`,
+    sourceId: `source-old-${j}`,
+  }));
+  const ctx = baseContext();
+  ctx.organizations = batch.organizations.map((o, i) => ({
+    id: `db-org-${i}`,
+    slug: `org-${i}`,
+    nameJa: o.name,
+    type: "university" as const,
+    aliases: [o.name, `略称大${i}`],
+    ...({ description: "x".repeat(300), updatedAt: "2026-12-14T00:00:00Z" } as Record<string, unknown>),
+  }));
+  ctx.people = batch.rows.map((r, i) => ({
+    id: `db-person-${i}`,
+    slug: `person-${i}`,
+    displayNameJa: r.name,
+    aliases: [r.name],
+    ...({ bio: "y".repeat(300), updatedAt: "2026-12-14T00:00:00Z" } as Record<string, unknown>),
+  }));
+  ctx.memberships = batch.rows.map((_, i) => ({
+    id: `mem-${i}`,
+    personId: `db-person-${i}`,
+    organizationId: `db-org-${Math.floor(i / 2)}`,
+    organizationType: "university" as const,
+    type: "enrolled" as const,
+    startDate: "2023-04-01",
+    endDate: "2027-03-31",
+    startBasis: "inferred" as const,
+    endBasis: "inferred" as const,
+    endState: "ongoing" as const,
+    evidence: { kind: "university", raceObservations: hugeObservations },
+    ...({ dateEvidence: { kind: "university", raceObservations: hugeObservations } } as Record<string, unknown>),
+  }));
+  ctx.historicalResults = batch.rows.flatMap((_, i) =>
+    Array.from({ length: 10 }, (_, j) => ({
+      id: `res-${i}-${j}`,
+      personId: `db-person-${i}`,
+      organizationId: `db-org-${Math.floor(i / 2)}`,
+      organizationName: `テスト大学${Math.floor(i / 2)}`,
+      raceId: `race-${j}`,
+      raceSlug: `meet-${j}-10000m`,
+      raceName: `第${j}回テスト競技会 男子10000m`,
+      raceDate: `2025-0${(j % 9) + 1}-01`,
+      isStarter: true,
+      sourceId: "s1",
+    })),
+  );
+  ctx.historicalReferences = batch.rows.flatMap((_, i) =>
+    Array.from({ length: 8 }, (_, j) => ({
+      id: `ref-${i}-${j}`,
+      personId: `db-person-${i}`,
+      sourceId: `src-${j}`,
+      sourceKey: `meet-${j}:row:${i}`,
+      entityType: "governance_person_observation",
+      sourceUrl: `https://example.com/meet/${j}#row-${i}`,
+    })),
+  );
+
+  const state = initialNormalization();
+  // Only row:14 is disputed; row:2 has an identityRule citing res-2-0.
+  state.requests["person_identity:row:14"] = {
+    kind: "person_identity",
+    subjectRef: "row:14",
+    question: "identity",
+    context: {},
+    allowedIds: ["db-person-14"],
+    providedEvidence: [{ sourceId: "s1" }],
+  };
+  const metrics = emptyMetrics();
+  metrics.normalizationRuleMatches = [
+    {
+      subjectRef: "row:2",
+      targetId: "db-person-2",
+      rule: "exact_history_match",
+      evidenceRefs: ["result:res-2-0"],
+      weakerCandidateIds: [],
+    },
+  ];
+  const resolution = {
+    organizationMap: Object.fromEntries(batch.organizations.map((o, i) => [o.key, `db-org-${i}`])),
+    personMap: Object.fromEntries(batch.rows.map((r, i) => [r.key, `db-person-${i}`])),
+    findings: [],
+    changes: [],
+    metrics,
+  };
+
+  const payload = buildCrossCheckInput(batch, ctx, state, resolution);
+  const serialized = JSON.stringify(payload);
+  assert.ok(!serialized.includes("raceObservations"), "membership dateEvidence raceObservations must be stripped");
+  assert.ok(!serialized.includes("xxxxxxxx"), "raw DB org columns must be stripped");
+  assert.ok(!serialized.includes("yyyyyyyy"), "raw DB person columns must be stripped");
+  const evKeys = new Set(payload.catalog.evidence.map((e) => e.key));
+  assert.ok(evKeys.has("result:res-14-0"), "contested person keeps historical results");
+  assert.ok(evKeys.has("reference:ref-14-0"), "contested person keeps source references");
+  assert.ok(evKeys.has("result:res-2-0"), "cited rule match result must be retained");
+  assert.ok(evKeys.has("membership:mem-2"), "uncontested person still retains compact membership");
+  assert.ok(!evKeys.has("result:res-2-1"), "uncited historical results for uncontested person should be omitted");
+  assert.ok(!evKeys.has("result:res-0-0"), "uncontested person historical results should be omitted");
+  assert.ok(!evKeys.has("reference:ref-0-0"), "uncontested person source references should be omitted");
+  assert.ok((payload.overview.historyOmittedForUncontestedCount ?? 0) >= 14);
+
+  const calledSubjects: string[] = [];
+  await crossCheck(
+    batch,
+    ctx,
+    state,
+    resolution,
+    async (req) => {
+      calledSubjects.push(req.subjectRef);
+      return { crossAnswer: { issues: [] }, evidence: [] };
+    },
+    { maxRows: 4 },
+  );
+  assert.equal(calledSubjects.length, 1, `expected only the 1 disputed chunk to invoke LLM, got ${calledSubjects.join(",")}`);
+});
+
+test("boundPersonResearchRequest and boundOrganizationResearchRequest compact bloat and rank-truncate oversized candidates under 22KB", () => {
+  const hugeObservations = Array.from({ length: 40 }, (_, j) => ({
+    rowKey: `obs-${j}`,
+    raceDate: "2025-10-01",
+    sourceId: `source-very-long-identifier-${j}`,
+  }));
+  const nineCandidates = Array.from({ length: 9 }, (_, i) => ({
+    id: `cand-${i}`,
+    slug: `kojima-${i}`,
+    displayNameJa: "小島大輝",
+    aliases: ["小島大輝", "コジマダイキ"],
+    ...({ bio: "z".repeat(400), updatedAt: "2026-12-14T00:00:00Z" } as Record<string, unknown>),
+  }));
+  const nineMemberships = nineCandidates.map((c, i) => ({
+    id: `m-${i}`,
+    personId: c.id,
+    organizationId: i === 4 ? "org-josai" : `org-other-${i}`,
+    organizationType: "university" as const,
+    type: "enrolled" as const,
+    startBasis: "inferred" as const,
+    endBasis: "inferred" as const,
+    endState: "ongoing" as const,
+    evidence: { raceObservations: hugeObservations },
+    ...({ dateEvidence: { raceObservations: hugeObservations } } as Record<string, unknown>),
+  }));
+  const rawNineReq = {
+    kind: "person_identity" as const,
+    subjectRef: "row-kojima",
+    question: "确认同人或不同人",
+    allowedIds: nineCandidates.map((c) => c.id),
+    allowNetwork: true,
+    context: {
+      row: { key: "row-kojima", name: "小島大輝", organizationKey: "o1", memberships: [], pbs: [{ discipline: "m10000", mark: "30:16.02" }] },
+      affiliation: { source: { key: "o1", name: "城西大", type: "university" }, organizationId: "org-josai", canonical: { id: "org-josai", slug: "josai", nameJa: "城西大学", type: "university", aliases: ["城西大"] } },
+      candidates: nineCandidates,
+      memberships: nineMemberships,
+    },
+  };
+  assert.ok(JSON.stringify(rawNineReq).length > 24_000, "raw uncompacted 9-candidate request should exceed 24KB");
+  const boundedNine = boundPersonResearchRequest(rawNineReq);
+  assert.ok(JSON.stringify(boundedNine).length < 22_000, "compacted 9-candidate request should fit well under 22KB");
+  assert.equal(boundedNine.allowedIds.length, 9, "all 9 candidates should be preserved after compaction");
+
+  const sixtyCandidates = Array.from({ length: 60 }, (_, i) => ({
+    id: `p-${i}`,
+    slug: `p-${i}`,
+    displayNameJa: i === 55 ? "佐藤翔太" : `佐藤翔太${i}`,
+    displayNameKana: "サトウ ショウタ",
+    birthDate: i === 58 ? "2000-01-01" : undefined,
+    aliases: [`サトウショウタ${i}`, `SATO Shota ${i}`, `AliasExtraLongNameVariantForTesting${i}`],
+  }));
+  const sixtyMemberships = sixtyCandidates.flatMap((c, i) => [
+    {
+      id: `m-${i}-a`,
+      personId: c.id,
+      organizationId: i === 55 ? "org-target" : `org-a-${i}`,
+      organizationType: "university" as const,
+      type: "enrolled" as const,
+      startDate: "2023-04-01",
+      endDate: "2027-03-31",
+      startBasis: "inferred" as const,
+      endBasis: "inferred" as const,
+      endState: "ongoing" as const,
+    },
+    {
+      id: `m-${i}-b`,
+      personId: c.id,
+      organizationId: `org-b-${i}`,
+      organizationType: "high_school" as const,
+      type: "enrolled" as const,
+      startDate: "2020-04-01",
+      endDate: "2023-03-31",
+      startBasis: "inferred" as const,
+      endBasis: "inferred" as const,
+      endState: "ended" as const,
+    },
+  ]);
+  const rawSixtyReq = {
+    kind: "person_identity" as const,
+    subjectRef: "row-sato",
+    question: "确认同人或不同人",
+    allowedIds: sixtyCandidates.map((c) => c.id),
+    allowNetwork: true,
+    context: {
+      row: { key: "row-sato", name: "佐藤翔太", birthDate: "2004-05-01", organizationKey: "o1", memberships: [], pbs: [] },
+      affiliation: { source: { key: "o1", name: "青山学院大学", type: "university" }, organizationId: "org-target" },
+      candidates: sixtyCandidates,
+      memberships: sixtyMemberships,
+      lightAssessment: {
+        reason: "候选众多",
+        assessments: sixtyCandidates.map((c, i) => ({
+          candidateId: c.id,
+          nameRelation: i === 55 ? "exact" : "different",
+          samePersonPlausibility: i === 55 ? ("high" as const) : i === 50 ? ("medium" as const) : ("low" as const),
+          reason: `评估原因说明文本-${i}-${"详情".repeat(12)}`,
+        })),
+      },
+    },
+  };
+  const boundedSixty = boundPersonResearchRequest(rawSixtyReq);
+  assert.ok(JSON.stringify(boundedSixty).length <= 22_000, "truncated request must fit under 22KB");
+  assert.ok(boundedSixty.allowedIds.length < 60 && boundedSixty.allowedIds.length >= 5);
+  assert.equal(boundedSixty.allowedIds[0], "p-55", "high-plausibility + exact name + same org candidate must rank #1");
+  assert.ok(boundedSixty.allowedIds.includes("p-50"), "medium-plausibility candidate must be retained");
+  assert.ok(boundedSixty.allowedIds.includes("p-58"), "explicit birthConflict candidate must be retained");
+  const trunc = (boundedSixty.context as { candidateTruncation?: { totalCandidates: number; includedCandidates: number; omittedLowPriorityCount: number } }).candidateTruncation;
+  assert.equal(trunc?.totalCandidates, 60);
+  assert.equal(trunc?.includedCandidates, boundedSixty.allowedIds.length);
+  assert.equal(trunc?.omittedLowPriorityCount, 60 - boundedSixty.allowedIds.length);
+
+  const manyOrgs = Array.from({ length: 220 }, (_, i) => ({
+    id: `o-${i}`,
+    slug: `o-${i}`,
+    nameJa: i === 180 ? "青山学院大学" : `関東地区大学陸上競技部テスト組織名称${i}`,
+    type: "university" as const,
+    aliases: [`別名組織${i}`, `旧称大学陸上競技部${i}`],
+  }));
+  const boundedOrg = boundOrganizationResearchRequest({
+    kind: "organization_identity",
+    subjectRef: "org-agu",
+    question: "组织核验",
+    allowedIds: manyOrgs.map((o) => o.id),
+    allowNetwork: true,
+    context: { organization: { key: "org-agu", name: "青山学院大", type: "university" }, candidates: manyOrgs },
+  });
+  assert.ok(JSON.stringify(boundedOrg).length <= 22_000);
+  assert.equal(boundedOrg.allowedIds[0], "o-180", "exact normalized org match must rank #1");
 });

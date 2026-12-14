@@ -1,12 +1,20 @@
 // 修改归一化阶段、候选门槛或核查规则时，主动提醒用户评估观测页三语图例与悬浮说明。
 // 阶段性实验不必每次同步；待发布版本确定后再按实际 diff 核对。
-import type { BatchInput, Context, Metrics, Resolution } from "./contracts.js";
+import type { BatchInput, Context, Membership, Metrics, Org, Person, PersonRow, Resolution } from "./contracts.js";
 import { emptyMetrics } from "./contracts.js";
 import { normalizeOrganizations, normalizePeople } from "./agents.js";
 import type { Researcher, ResearchOutcome, ResearchRequest } from "./research.js";
 import { batchAnswerSchema, crossAnswerSchema } from "./research.js";
-import { buildCrossCheckInput } from "./cross-check-input.js";
-import { isOrganizationAbbreviationRecallMatch, normalizeName } from "./rules.js";
+import {
+  buildCrossCheckInput,
+  compactHistoricalReferenceForLlm,
+  compactHistoricalResultForLlm,
+  compactMembershipForLlm,
+  compactOrganizationForLlm,
+  compactPersonForLlm,
+  compactRowForLlm,
+} from "./cross-check-input.js";
+import { isOrganizationAbbreviationRecallMatch, normalizeName, normalizeOrganizationName } from "./rules.js";
 import { mapWithConcurrency } from "./config.js";
 
 export const NORMALIZATION_POLICY_VERSION = "whole-group-cross-check/11";
@@ -189,16 +197,240 @@ export async function projectNormalization(batchId: string, input: BatchInput, c
   return result;
 }
 
+const MAX_SINGLE_RESEARCH_CHARS = 22_000;
+
+function compactRequestContextForLlm(r: ResearchRequest): unknown {
+  if (!r.context || typeof r.context !== "object" || Array.isArray(r.context)) return r.context;
+  const ctx = r.context as Record<string, unknown>;
+  if (r.kind === "person_identity") {
+    const out: Record<string, unknown> = { ...ctx };
+    if (ctx.row && typeof ctx.row === "object" && "key" in ctx.row && "memberships" in ctx.row) {
+      out.row = compactRowForLlm(ctx.row as PersonRow);
+    }
+    if (ctx.affiliation && typeof ctx.affiliation === "object") {
+      const aff = ctx.affiliation as Record<string, unknown>;
+      out.affiliation = {
+        ...aff,
+        ...(aff.canonical && typeof aff.canonical === "object" && "nameJa" in aff.canonical
+          ? { canonical: compactOrganizationForLlm(aff.canonical as Org) }
+          : {}),
+      };
+    }
+    if (Array.isArray(ctx.candidates)) {
+      out.candidates = ctx.candidates.map((c) =>
+        c && typeof c === "object" && "displayNameJa" in c ? compactPersonForLlm(c as Person) : c,
+      );
+    }
+    if (Array.isArray(ctx.memberships)) {
+      out.memberships = ctx.memberships.map((m) =>
+        m && typeof m === "object" && "personId" in m && "organizationId" in m
+          ? compactMembershipForLlm(m as Membership)
+          : m,
+      );
+    }
+    return out;
+  }
+  if (r.kind === "organization_identity") {
+    const out: Record<string, unknown> = { ...ctx };
+    if (Array.isArray(ctx.candidates)) {
+      out.candidates = ctx.candidates.map((o) =>
+        o && typeof o === "object" && "nameJa" in o ? compactOrganizationForLlm(o as Org) : o,
+      );
+    }
+    return out;
+  }
+  return r.context;
+}
+
+export function boundPersonResearchRequest(
+  request: ResearchRequest,
+  maxChars = MAX_SINGLE_RESEARCH_CHARS,
+): ResearchRequest {
+  const compacted: ResearchRequest = {
+    ...request,
+    context: compactRequestContextForLlm(request),
+  };
+  if (JSON.stringify(compacted).length <= maxChars) return compacted;
+  if (!compacted.context || typeof compacted.context !== "object" || Array.isArray(compacted.context)) {
+    return compacted;
+  }
+  const ctx = compacted.context as {
+    row?: { name?: string; kana?: string; roman?: string; birthDate?: string };
+    affiliation?: { organizationId?: string };
+    candidates?: Array<{
+      id: string;
+      displayNameJa?: string;
+      displayNameKana?: string;
+      displayNameRoman?: string;
+      birthDate?: string;
+      aliases?: string[];
+    }>;
+    memberships?: Array<{ personId: string; organizationId?: string }>;
+    lightAssessment?: {
+      reason?: string;
+      assessments?: Array<{ candidateId: string; samePersonPlausibility?: "low" | "medium" | "high" }>;
+    };
+    [key: string]: unknown;
+  };
+  const candidates = ctx.candidates ?? [];
+  if (candidates.length <= 1) return compacted;
+  const memberships = ctx.memberships ?? [];
+  const assessments = ctx.lightAssessment?.assessments ?? [];
+  const plausibilityById = new Map(assessments.map((a) => [a.candidateId, a.samePersonPlausibility]));
+  const rowName = ctx.row?.name ? normalizeName(ctx.row.name) : "";
+  const rowKana = ctx.row?.kana ? normalizeName(ctx.row.kana) : "";
+  const rowRoman = ctx.row?.roman ? normalizeName(ctx.row.roman) : "";
+  const rowBirth = ctx.row?.birthDate;
+  const targetOrgId = ctx.affiliation?.organizationId;
+  const membershipsByPerson = new Map<string, Array<{ personId: string; organizationId?: string }>>();
+  for (const m of memberships) {
+    const list = membershipsByPerson.get(m.personId) ?? [];
+    list.push(m);
+    membershipsByPerson.set(m.personId, list);
+  }
+  const score = (c: (typeof candidates)[number]) => {
+    let s = 0;
+    const p = plausibilityById.get(c.id);
+    if (p === "high") s += 1000;
+    else if (p === "medium") s += 500;
+    else if (p === undefined) s += 200;
+    if (rowBirth && c.birthDate) {
+      s += rowBirth === c.birthDate ? 300 : 400; // Keep explicit birth conflicts visible.
+    }
+    if (rowName && c.displayNameJa && normalizeName(c.displayNameJa) === rowName) s += 150;
+    if (rowKana && c.displayNameKana && normalizeName(c.displayNameKana) === rowKana) s += 80;
+    if (rowRoman && c.displayNameRoman && normalizeName(c.displayNameRoman) === rowRoman) s += 80;
+    const personMems = membershipsByPerson.get(c.id) ?? [];
+    if (targetOrgId && personMems.some((m) => m.organizationId === targetOrgId)) s += 120;
+    if (personMems.length) s += 20;
+    return s;
+  };
+  const ranked = candidates
+    .map((c, idx) => ({ c, idx, score: score(c) }))
+    .sort((a, b) => b.score - a.score || a.idx - b.idx)
+    .map((x) => x.c);
+
+  const buildPruned = (count: number): ResearchRequest => {
+    const kept = ranked.slice(0, count);
+    const keptIds = new Set(kept.map((c) => c.id));
+    const omittedCount = ranked.length - kept.length;
+    return {
+      ...compacted,
+      allowedIds: kept.map((c) => c.id),
+      question:
+        compacted.question +
+        ` 注意：原候选共${ranked.length}名，已按相关度保留前${kept.length}名高优先级候选；未命中可返回unresolved，切勿仅因未列出全部低相关候选而误判distinct。`,
+      context: {
+        ...ctx,
+        candidates: kept,
+        memberships: memberships.filter((m) => keptIds.has(m.personId)),
+        ...(ctx.lightAssessment
+          ? {
+              lightAssessment: {
+                ...ctx.lightAssessment,
+                assessments: assessments.filter((a) => keptIds.has(a.candidateId)),
+              },
+            }
+          : {}),
+        candidateTruncation: {
+          totalCandidates: ranked.length,
+          includedCandidates: kept.length,
+          omittedLowPriorityCount: omittedCount,
+        },
+      },
+    };
+  };
+
+  let lo = 1;
+  let hi = ranked.length - 1;
+  let best: ResearchRequest | undefined;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidateReq = buildPruned(mid);
+    if (JSON.stringify(candidateReq).length <= maxChars) {
+      best = candidateReq;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best ?? buildPruned(1);
+}
+
+export function boundOrganizationResearchRequest(
+  request: ResearchRequest,
+  maxChars = MAX_SINGLE_RESEARCH_CHARS,
+): ResearchRequest {
+  const compacted: ResearchRequest = {
+    ...request,
+    context: compactRequestContextForLlm(request),
+  };
+  if (JSON.stringify(compacted).length <= maxChars) return compacted;
+  if (!compacted.context || typeof compacted.context !== "object" || Array.isArray(compacted.context)) {
+    return compacted;
+  }
+  const ctx = compacted.context as {
+    organization?: { name?: string; type?: string };
+    candidates?: Array<{ id: string; nameJa?: string; type?: string; aliases?: string[] }>;
+    [key: string]: unknown;
+  };
+  const candidates = ctx.candidates ?? [];
+  if (candidates.length <= 1) return compacted;
+  const orgName = ctx.organization?.name ? normalizeOrganizationName(ctx.organization.name) : "";
+  const ranked = candidates
+    .map((c, idx) => {
+      let s = 0;
+      if (orgName && c.nameJa && normalizeOrganizationName(c.nameJa) === orgName) s += 500;
+      if (orgName && (c.aliases ?? []).some((a) => normalizeOrganizationName(a) === orgName)) s += 300;
+      if (ctx.organization?.type && c.type === ctx.organization.type) s += 100;
+      return { c, idx, score: s };
+    })
+    .sort((a, b) => b.score - a.score || a.idx - b.idx)
+    .map((x) => x.c);
+
+  const buildPruned = (count: number): ResearchRequest => {
+    const kept = ranked.slice(0, count);
+    return {
+      ...compacted,
+      allowedIds: kept.map((c) => c.id),
+      context: {
+        ...ctx,
+        candidates: kept,
+        candidateTruncation: {
+          totalCandidates: ranked.length,
+          includedCandidates: kept.length,
+          omittedLowPriorityCount: ranked.length - kept.length,
+        },
+      },
+    };
+  };
+
+  let lo = 1;
+  let hi = ranked.length - 1;
+  let best: ResearchRequest | undefined;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidateReq = buildPruned(mid);
+    if (JSON.stringify(candidateReq).length <= maxChars) {
+      best = candidateReq;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best ?? buildPruned(1);
+}
+
 function itemsFor(requests: ResearchRequest[], ctx: Context) {
   return requests.map(r => ({
     itemKey: keyOf(r), allowedIds: r.allowedIds,
-    context: r.context,
+    context: compactRequestContextForLlm(r),
     // Catalog keys are record IDs scoped to the item; the final sentinel exposes truncation.
     evidence: [
       { key: `source:${r.subjectRef}`, kind: "source", value: r.providedEvidence ?? [] },
-      ...ctx.historicalResults?.filter(h => r.allowedIds.includes(h.personId)).map(h => ({ key: `result:${h.id}`, kind: "historical_result", value: h })) ?? [],
-      ...ctx.historicalReferences?.filter(h => r.allowedIds.includes(h.personId)).map(h => ({ key: `reference:${h.id}`, kind: "source_reference", value: h })) ?? [],
-      ...ctx.memberships.filter(m => r.allowedIds.includes(m.personId)).map(m => ({ key: `membership:${m.id}`, kind: "membership", value: m })),
+      ...ctx.historicalResults?.filter(h => r.allowedIds.includes(h.personId)).map(h => ({ key: `result:${h.id}`, kind: "historical_result", value: compactHistoricalResultForLlm(h, true) })) ?? [],
+      ...ctx.historicalReferences?.filter(h => r.allowedIds.includes(h.personId)).map(h => ({ key: `reference:${h.id}`, kind: "source_reference", value: compactHistoricalReferenceForLlm(h) })) ?? [],
+      ...ctx.memberships.filter(m => r.allowedIds.includes(m.personId)).map(m => ({ key: `membership:${m.id}`, kind: "membership", value: compactMembershipForLlm(m) })),
     ],
     historyLimitPerPerson: 10,
     historyMayBeTruncated: r.allowedIds.some(id => (ctx.historicalResults?.filter(h => h.personId === id).length ?? 0) > 10 || (ctx.historicalReferences?.filter(h => h.personId === id).length ?? 0) > 10),
@@ -307,6 +539,49 @@ export async function lightBatch(domain: "organization" | "person", state: Norma
   } else stage(metrics, `${domain}_light_batch`, 0, 0, started);
   return next;
 }
+function chunkNeedsCrossCheck(
+  chunkInput: BatchInput,
+  context: ReturnType<typeof buildCrossCheckInput>,
+  resolution: Resolution,
+): boolean {
+  if (context.items.length > 0 || context.validationWarnings.length > 0) return true;
+  const rowKeys = new Set(chunkInput.rows.map((r) => r.key));
+  const orgKeys = new Set(chunkInput.organizations.map((o) => o.key));
+  if (
+    resolution.findings.some(
+      (f) =>
+        (f.status === "unresolved" || f.code === "organization_duplicate_candidates") &&
+        (rowKeys.has(f.subjectRef) || orgKeys.has(f.subjectRef)),
+    )
+  ) {
+    return true;
+  }
+  if (
+    resolution.changes.some(
+      (c) =>
+        ["merge_person", "merge_organization", "split_person", "create_organization"].includes(
+          c.operation.kind,
+        ) &&
+        (rowKeys.has(c.key) ||
+          orgKeys.has(c.key) ||
+          orgKeys.has(c.key.replace(/^org:/, "")) ||
+          rowKeys.has(c.key.replace(/^person:/, ""))),
+    )
+  ) {
+    return true;
+  }
+  const seenPersons = new Set<string>();
+  for (const row of context.rows) {
+    if (!row.provisionalPersonId || row.candidateIds.length > 1) return true;
+    if (seenPersons.has(row.provisionalPersonId)) return true;
+    seenPersons.add(row.provisionalPersonId);
+  }
+  for (const org of context.organizations) {
+    if (!org.provisionalOrganizationId) return true;
+  }
+  return false;
+}
+
 export async function crossCheck(input: BatchInput, ctx: Context, state: NormalizationState,
   resolution: Resolution, research: Researcher, limits?: ChunkLimits): Promise<NormalizationState> {
   // cross-check 只发现批次内部不一致，结果还要经过 validate 和后续裁决。
@@ -322,6 +597,7 @@ export async function crossCheck(input: BatchInput, ctx: Context, state: Normali
   for (const [chunkIdx, chunkInput] of chunks.entries()) {
     const context = buildCrossCheckInput(chunkInput, ctx, state, resolution);
     for (const e of context.catalog.evidence) allRefs.add(e.key);
+    if (chunks.length > 1 && !chunkNeedsCrossCheck(chunkInput, context, resolution)) continue;
     const outcome = await research({ kind: "normalization_cross_check",
       subjectRef: chunks.length > 1 ? `${input.raceSlug}#${chunkIdx + 1}/${chunks.length}` : input.raceSlug,
       question: "检查全组暂定组织与人物结论的矛盾/循环证据。rows/organizations保留全组来源事实；candidateIds及暂定ID引用共享catalog，items是已有判断摘要，不是独立证据。仅引用catalog.evidence中的key。历史仅为已加载子集，注意截断标记；DNS不是出场，普通赛与NCG不可混淆，学校名称不能自动推出年级或Membership。只提出问题，不作合并拆分。组织问题引用source:组织key，人物列出该组织的来源行key。personKeys只能填写rows[].key（例如1766），绝不能填写provisionalPersonId或candidateIds；每个问题只涉及一个organizationKey，该问题的人物行必须属于该组织，跨组织问题拆开。candidateIds是宽松召回集合，不是已确认映射；gov暂定ID和无候选的新来源档案是正常流程，不能仅凭候选宽泛、无catalog匹配或当前DNS保留独立档案就报身份冲突。没有实质矛盾返回issues空数组。",
@@ -473,13 +749,13 @@ export async function researchOrganizations(input: BatchInput, ctx: Context, sta
     const org = input.organizations.find(o => o.key === key)!;
     const saved = state.requests[`organization_identity:${key}`];
     const candidates = ctx.organizations.filter(o => saved?.allowedIds.includes(o.id));
-    const request: ResearchRequest = {
+    const request: ResearchRequest = boundOrganizationResearchRequest({
       kind: "organization_identity", subjectRef: key, allowNetwork: true,
       question: "联网核验单个来源组织的真实身份及其与候选组织的关系。优先学校/组织官网、赛事官方名录。充分使用已有aliases；旧称、更名、新体制须查官方沿革、继承关系；仅同集团、名称近似或共同选手不足以确认同队。即使发现存量重复档案也只判断本次映射，交独立维护，不在主图合并。结合赛事日期，引用搜索工具返回的URL和支持结论的原文。不可用暂定选手同人结论证明组织相同。只能match已有候选ID、distinct或unresolved；不得合并、拆分、编造ID或推断Membership。无可靠证据则unresolved。",
       context: { organization: org, candidates, event: { raceSlug: input.raceSlug, raceDate: ctx.raceDate },
         conflicts: state.issues.filter(i => i.organizationKey === key).map(i => ({ issueType: i.issueType, reason: i.reason })) },
       allowedIds: candidates.map(o => o.id),
-    };
+    });
     return { key, saved, candidates, request };
   });
   const outcomes = await mapWithConcurrency(entries, concurrency, async ({ request }) =>
@@ -572,7 +848,7 @@ export async function deepResearch(state: NormalizationState, resolution: Resolu
     eligibleEntries.push({
       r,
       decision,
-      request: {
+      request: boundPersonResearchRequest({
         ...r,
         question: r.question + " 核查轻量层指出的具体同人疑点（包括同音异字、可能OCR/误录）；lightAssessment只是待验证假设，不是独立证据。根据可靠来源确认同人、不同人或仍待确认，不得仅凭姓名相似或轻量等级下结论。",
         context: {
@@ -580,7 +856,7 @@ export async function deepResearch(state: NormalizationState, resolution: Resolu
           lightAssessment: { reason: answer?.reason, assessments: decision?.personAssessments ?? [] },
         },
         allowNetwork: true,
-      },
+      }),
     });
   }
   const outcomes = await mapWithConcurrency(eligibleEntries, concurrency, async ({ request }) =>

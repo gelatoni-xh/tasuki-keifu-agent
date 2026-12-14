@@ -101,3 +101,64 @@ test("v2 merges native LangGraph runs under the batch attempt root trace tree", 
   assert.equal(graphRuns[0].trace_id, root.id);
   assert.equal(nodeRuns[0].trace_id, root.id);
 });
+
+test("v2 deduplicates LangChainTracer across compiled subgraphs without No chain run to end warnings", async () => {
+  const created: Array<Record<string, unknown>> = [];
+  const updated: string[] = [];
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(" "));
+  };
+  try {
+    const client = {
+      async createRun(run: Record<string, unknown>) { created.push(run); },
+      async updateRun(id: string) { updated.push(id); },
+      async flush() {},
+    };
+    const tracer = createGovernanceTracer({ GOVERNANCE_LANGSMITH_TRACING: "true", LANGSMITH_API_KEY: "test-key" }, client as never)!;
+    const attempt = tracer.startAttempt(scope, { unitType: "group" } as never);
+    const SubState = Annotation.Root({ value: Annotation<number>() });
+    const subGraph = new StateGraph(SubState)
+      .addNode("inner_a", (s) => ({ value: s.value + 10 }))
+      .addNode("inner_b", (s) => ({ value: s.value + 1 }))
+      .addEdge(START, "inner_a")
+      .addEdge("inner_a", "inner_b")
+      .addEdge("inner_b", END)
+      .compile({ name: "child_subgraph" });
+    const parentGraph = new StateGraph(SubState)
+      .addNode("outer_before", (s) => ({ value: s.value + 1 }))
+      .addNode("sub", subGraph)
+      .addEdge(START, "outer_before")
+      .addEdge("outer_before", "sub")
+      .addEdge("sub", END)
+      .compile({ name: "parent_graph" });
+
+    const out = await attempt.withGraphContext(() =>
+      parentGraph.invoke(
+        { value: 1 },
+        { callbacks: tracer.graphCallbacks(), metadata: { taskId: scope.taskId } },
+      ),
+    );
+    assert.equal(out.value, 13);
+    attempt.end("succeeded");
+    await tracer.flush();
+    await new Promise((r) => setTimeout(r, 50));
+
+    assert.deepEqual(
+      warnings.filter((w) => w.includes("No chain run to end")),
+      [],
+      `unexpected LangChainTracer warnings: ${warnings.join("; ")}`,
+    );
+    const root = created.find((r) => r.name === "governance_batch_attempt");
+    assert.ok(root?.id);
+    for (const name of ["parent_graph", "outer_before", "child_subgraph", "inner_a", "inner_b"]) {
+      const runs = created.filter((r) => r.name === name);
+      assert.equal(runs.length, 1, `expected exactly 1 createRun for ${name}, got ${runs.length}`);
+      assert.equal(runs[0].trace_id, root.id, `${name} should share root trace_id`);
+    }
+    assert.equal(created.length, updated.length, "every created run should be updated exactly once");
+  } finally {
+    console.warn = origWarn;
+  }
+});

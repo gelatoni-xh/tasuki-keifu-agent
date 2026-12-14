@@ -781,8 +781,11 @@ test("membership-only graph persists year precision and never reintroduces race-
   input.batches[0].organizations[0].type = "corporate_team";
   input.batches[0].rows[0].memberships = [{ organizationKey: "u", type: "affiliated", startDate: "2024-04-01", endState: "unknown" }];
   let calls = 0;
+  let checkpointsDuringRun = 0;
   const id = await db.submit(input, store);
-  const report = await new EventRunner(db, store, saver, { writeEnabled: true, researcher: async request => {
+  const report = await new EventRunner(db, store, saver, { writeEnabled: true, beforeApply: async () => {
+    checkpointsDuringRun = (await pool.query('SELECT count(*)::int AS n FROM governance_checkpoint.checkpoints WHERE thread_id IN (SELECT "graphThreadId" FROM governance."BatchAttempt" WHERE "batchId" IN (SELECT id FROM governance."GovernanceBatch" WHERE "eventTaskId"=$1))', [id])).rows[0].n;
+  }, researcher: async request => {
     calls++; assert.equal(request.kind, "membership_conflict");
     const evidence = [{ url: "https://official.example/join", quote: "2022年入部。" }];
     return { evidence, answer: { verdict: "correct_membership", reason: "仅能确认加入年份，清除错误具体日", targetId: null,
@@ -792,8 +795,9 @@ test("membership-only graph persists year precision and never reintroduces race-
   const stored = (await pool.query('SELECT * FROM public."Membership" WHERE id=\'mc\'')).rows[0];
   assert.equal(stored.startDate, null); assert.equal(stored.startYear, 2022); assert.equal(stored.startDateBasis, "source");
   assert.equal(stored.dateEvidence.originalSource, "retained");
-  const checkpoints = (await pool.query('SELECT checkpoint_ns FROM governance_checkpoint.checkpoints WHERE thread_id IN (SELECT "graphThreadId" FROM governance."BatchAttempt")')).rows;
-  assert.ok(checkpoints.length > 0);
+  assert.ok(checkpointsDuringRun > 0, "checkpoint must be persisted while graph runs");
+  const leftoverCheckpoints = (await pool.query('SELECT count(*)::int AS n FROM governance_checkpoint.checkpoints WHERE thread_id IN (SELECT "graphThreadId" FROM governance."BatchAttempt" WHERE "batchId" IN (SELECT id FROM governance."GovernanceBatch" WHERE "eventTaskId"=$1))', [id])).rows[0].n;
+  assert.equal(leftoverCheckpoints, 0, "succeeded batch checkpoint must be cleaned immediately after commit");
   const again = structuredClone(input); again.requestKey = "membership-year-preserved"; again.batches[0].rows[0].memberships = [];
   const next = await db.submit(again, store);
   assert.equal((await new EventRunner(db, store, saver, { writeEnabled: true, researcher: noResearch }).run(next))?.status, "completed");
@@ -1219,13 +1223,25 @@ test("#20 and #23 SQL loadContext recalls foreign Katakana↔Latin and single-ch
   assert.equal((await pool.query('SELECT count(*)::int n FROM public."Membership" WHERE "organizationId"=\'u\'')).rows[0].n, 2);
 });
 
-test("checkpoints omit read-only context blobs, resume cleanly, and cleanupExpiredCheckpoints removes expired completed threads while keeping failed ones", async () => {
+test("checkpoints omit read-only context blobs, clean succeeded batches immediately while keeping failed ones, and cleanupExpiredCheckpoints handles orphans and expired failed tasks", async () => {
   await pool.query('TRUNCATE governance_checkpoint.checkpoints, governance_checkpoint.checkpoint_blobs, governance_checkpoint.checkpoint_writes');
 
-  // 1. Run full, membership_only, and person_facts_only batches and verify ZERO `context` blobs/writes are persisted.
+  // 1. Run full, membership_only, and person_facts_only batches and verify ZERO `context` blobs/writes are persisted
+  //    during execution and succeeded checkpoints are deleted immediately upon batch commit.
   const fullId = await db.submit(manifest("slim-cp-full"), new InlinePayloadStore());
+  let checkpointsBeforeApply = 0;
+  let contextBlobsDuringRun = 0;
+  let contextWritesDuringRun = 0;
   assert.equal(
-    (await new EventRunner(db, new InlinePayloadStore(), saver, { writeEnabled: true, researcher: noResearch }).run(fullId))?.status,
+    (await new EventRunner(db, new InlinePayloadStore(), saver, {
+      writeEnabled: true,
+      researcher: noResearch,
+      beforeApply: async () => {
+        checkpointsBeforeApply += (await pool.query(`SELECT count(*)::int n FROM governance_checkpoint.checkpoints`)).rows[0].n;
+        contextBlobsDuringRun += (await pool.query(`SELECT count(*)::int n FROM governance_checkpoint.checkpoint_blobs WHERE channel='context'`)).rows[0].n;
+        contextWritesDuringRun += (await pool.query(`SELECT count(*)::int n FROM governance_checkpoint.checkpoint_writes WHERE channel='context'`)).rows[0].n;
+      },
+    }).run(fullId))?.status,
     "completed",
   );
   const memInput = manifestSchema.parse(manifest("slim-cp-membership"));
@@ -1245,18 +1261,17 @@ test("checkpoints omit read-only context blobs, resume cleanly, and cleanupExpir
     "completed",
   );
 
+  assert.ok(checkpointsBeforeApply > 0, "checkpoints must be written before batch commit");
+  assert.equal(contextBlobsDuringRun, 0, "read-only Context must not be serialized into checkpoint_blobs");
+  assert.equal(contextWritesDuringRun, 0, "read-only Context must not be serialized into checkpoint_writes");
   assert.equal(
-    (await pool.query(`SELECT count(*)::int n FROM governance_checkpoint.checkpoint_blobs WHERE channel='context'`)).rows[0].n,
+    (await pool.query('SELECT count(*)::int n FROM governance_checkpoint.checkpoints')).rows[0].n,
     0,
-    "read-only Context must not be serialized into checkpoint_blobs",
-  );
-  assert.equal(
-    (await pool.query(`SELECT count(*)::int n FROM governance_checkpoint.checkpoint_writes WHERE channel='context'`)).rows[0].n,
-    0,
-    "read-only Context must not be serialized into checkpoint_writes",
+    "succeeded batches must immediately delete their checkpoints",
   );
 
-  // 2. Multi-batch task where batch 1 completes and batch 2 fails: batch 1's succeeded checkpoint expires while batch 2's failed checkpoint is preserved!
+  // 2. Multi-batch task where batch 1 completes and batch 2 fails:
+  //    batch 1's checkpoint is immediately deleted while batch 2's failed checkpoint is preserved for retry!
   const partialInput = manifestSchema.parse(manifest("slim-cp-partial-fail"));
   const partialId = await db.submit(partialInput, new InlinePayloadStore());
   let failOnce = true;
@@ -1276,27 +1291,36 @@ test("checkpoints omit read-only context blobs, resume cleanly, and cleanupExpir
     /Simulated batch 2 failure/,
   );
 
-  // Age all timestamps beyond 7 days to test cleanupExpiredCheckpoints.
+  const remainingAfterFail = (await pool.query('SELECT DISTINCT thread_id FROM governance_checkpoint.checkpoints')).rows;
+  assert.equal(remainingAfterFail.length, 1, "only failed batch 2 checkpoint should remain");
+  const failedThreadId = remainingAfterFail[0].thread_id as string;
+
+  // Insert an orphan checkpoint thread (no matching BatchAttempt) to verify fallback cleanup.
   await pool.query(
-    `UPDATE governance."EventImportTask" SET "completedAt"=now()-interval '10 days' WHERE "completedAt" IS NOT NULL`,
-  );
-  await pool.query(
-    `UPDATE governance."GovernanceBatch" SET "completedAt"=now()-interval '10 days' WHERE "completedAt" IS NOT NULL`,
-  );
-  await pool.query(
-    `UPDATE governance."BatchAttempt" SET "endedAt"=now()-interval '10 days' WHERE "endedAt" IS NOT NULL`,
+    `INSERT INTO governance_checkpoint.checkpoints (thread_id, checkpoint_ns, checkpoint_id, checkpoint, metadata)
+     VALUES ('orphan-thread-1', '', 'cp-orphan-1', '{}'::jsonb, '{}'::jsonb)`,
   );
 
   const beforeObsCount = (await pool.query('SELECT count(*)::int n FROM governance."AgentExecution"')).rows[0].n;
-  const cleaned = await cleanupExpiredCheckpoints(pool, saver, 7);
-  // 2 (full) + 1 (membership_only) + 1 (person_facts_only) + 1 (succeeded batch 1 of partialId) = 5 threads deleted.
-  assert.equal(cleaned.deletedThreads, 5);
-  assert.equal(cleaned.retentionDays, 7);
-  // Failed batch 2 checkpoint MUST still exist for retry/recovery!
+  // With retentionDays=0 and failedRetentionDays=14, orphan is cleaned while recent failed batch 2 is preserved!
+  const cleaned1 = await cleanupExpiredCheckpoints(pool, saver, 0, 14);
+  assert.equal(cleaned1.deletedThreads, 1);
+  assert.equal(cleaned1.retentionDays, 0);
+  assert.equal(cleaned1.failedRetentionDays, 14);
   const remainingThreads = (await pool.query('SELECT DISTINCT thread_id FROM governance_checkpoint.checkpoints')).rows;
-  assert.equal(remainingThreads.length, 1);
-  // Running cleanup again immediately should be a no-op (EXISTS filter skips already-deleted threads).
-  assert.equal((await cleanupExpiredCheckpoints(pool, saver, 7)).deletedThreads, 0);
+  assert.deepEqual(remainingThreads.map((r) => r.thread_id), [failedThreadId], "recent failed checkpoint must be preserved");
+  // Running cleanup again immediately should be a no-op.
+  assert.equal((await cleanupExpiredCheckpoints(pool, saver, 0, 14)).deletedThreads, 0);
+
+  // Aging the abandoned failed task past 14 days allows fallback cleanup to reclaim it.
+  await pool.query(
+    `UPDATE governance."EventImportTask" SET "completedAt"=now()-interval '20 days', "updatedAt"=now()-interval '20 days' WHERE id=$1`,
+    [partialId],
+  );
+  const cleaned2 = await cleanupExpiredCheckpoints(pool, saver, 0, 14);
+  assert.equal(cleaned2.deletedThreads, 1);
+  assert.equal((await pool.query('SELECT count(*)::int n FROM governance_checkpoint.checkpoints')).rows[0].n, 0);
+
   // Observability data in governance.* MUST be 100% untouched.
   assert.equal(
     (await pool.query('SELECT count(*)::int n FROM governance."AgentExecution"')).rows[0].n,
@@ -1306,9 +1330,9 @@ test("checkpoints omit read-only context blobs, resume cleanly, and cleanupExpir
 
 test("dedupe_membership merges duplicate memberships cleanly in dry-run and apply with audit trail and mismatch guard", async () => {
   await pool.query(`INSERT INTO public."Membership"(id,"personId","organizationId",type,role,"startDate","endDate","startYear","endYear","startDateBasis","endDateBasis","endState","sourceId","updatedAt") VALUES
-    ('m-keep-dated','p','u','enrolled','athlete','2022-04-01','2026-03-31',2022,2026,'unknown','unknown','unknown','s1',now()),
-    ('m-dup-inferred','p','u','enrolled','athlete','2022-04-01','2026-03-31',2022,2026,'inferred','inferred','ended','s2',now()),
-    ('m-dup-shell','p','u','enrolled','athlete',NULL,NULL,NULL,NULL,'unknown','unknown','unknown','s2',now())`);
+    ('m-keep-dated','p','u','enrolled','athlete','2022-04-01','2026-03-31',2022,2026,'unknown','unknown','unknown','s',now()),
+    ('m-dup-inferred','p','u','enrolled','athlete','2022-04-01','2026-03-31',2022,2026,'inferred','inferred','ended','s',now()),
+    ('m-dup-shell','p','u','enrolled','athlete',NULL,NULL,NULL,NULL,'unknown','unknown','unknown','s',now())`);
 
   const dry = await executeResolutionFile(
     db,

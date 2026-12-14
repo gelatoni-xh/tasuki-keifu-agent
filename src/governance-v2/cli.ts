@@ -2,7 +2,7 @@ import "dotenv/config";
 import path from "node:path";
 import { adaptRacePayload } from "./legacy-adapter.js";
 import { manifestSchema } from "./contracts.js";
-import { positiveInteger, nonNegative } from "./config.js";
+import { positiveInteger, nonNegativeInteger, nonNegative } from "./config.js";
 import { readFile } from "node:fs/promises";
 import { PostgresSaver } from "@langchain/langgraph-checkpoint-postgres";
 import {
@@ -90,12 +90,17 @@ async function main() {
       return;
     }
     if (command === "cleanup-checkpoints") {
-      const days = positiveInteger(
+      const days = nonNegativeInteger(
         process.env.GOVERNANCE_CHECKPOINT_RETENTION_DAYS,
-        7,
+        0,
         365,
       );
-      const result = await cleanupExpiredCheckpoints(pool, saver, days);
+      const failedDays = positiveInteger(
+        process.env.GOVERNANCE_FAILED_CHECKPOINT_RETENTION_DAYS,
+        14,
+        365,
+      );
+      const result = await cleanupExpiredCheckpoints(pool, saver, days, failedDays);
       console.log(JSON.stringify(result));
       return;
     }
@@ -189,9 +194,14 @@ async function main() {
         2,
         5,
       );
-      const checkpointRetentionDays = positiveInteger(
+      const checkpointRetentionDays = nonNegativeInteger(
         process.env.GOVERNANCE_CHECKPOINT_RETENTION_DAYS,
-        7,
+        0,
+        365,
+      );
+      const failedCheckpointRetentionDays = positiveInteger(
+        process.env.GOVERNANCE_FAILED_CHECKPOINT_RETENTION_DAYS,
+        14,
         365,
       );
       const checkpointCleanupIntervalMs = positiveInteger(
@@ -205,6 +215,7 @@ async function main() {
           researchTimeoutMs,
           researchConcurrency,
           checkpointRetentionDays,
+          failedCheckpointRetentionDays,
           checkpointCleanupIntervalMs,
           logicalRequestBudget: "unlimited",
           maxResearchAttempts: 3,
@@ -264,6 +275,7 @@ async function main() {
               pool,
               saver,
               checkpointRetentionDays,
+              failedCheckpointRetentionDays,
             );
             if (cleaned.deletedThreads > 0) {
               console.info(
