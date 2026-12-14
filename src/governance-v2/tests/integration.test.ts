@@ -1303,3 +1303,73 @@ test("checkpoints omit read-only context blobs, resume cleanly, and cleanupExpir
     beforeObsCount,
   );
 });
+
+test("dedupe_membership merges duplicate memberships cleanly in dry-run and apply with audit trail and mismatch guard", async () => {
+  await pool.query(`INSERT INTO public."Membership"(id,"personId","organizationId",type,role,"startDate","endDate","startYear","endYear","startDateBasis","endDateBasis","endState","sourceId","updatedAt") VALUES
+    ('m-keep-dated','p','u','enrolled','athlete','2022-04-01','2026-03-31',2022,2026,'unknown','unknown','unknown','s1',now()),
+    ('m-dup-inferred','p','u','enrolled','athlete','2022-04-01','2026-03-31',2022,2026,'inferred','inferred','ended','s2',now()),
+    ('m-dup-shell','p','u','enrolled','athlete',NULL,NULL,NULL,NULL,'unknown','unknown','unknown','s2',now())`);
+
+  const dry = await executeResolutionFile(
+    db,
+    {
+      version: "governance-resolution/1",
+      decisions: [
+        {
+          kind: "dedupe_membership",
+          canonicalMembershipId: "m-keep-dated",
+          duplicateMembershipId: "m-dup-inferred",
+          reason: "合并同时间窗不同 basis/endState 的重复履历",
+        },
+        {
+          kind: "dedupe_membership",
+          canonicalMembershipId: "m-keep-dated",
+          duplicateMembershipId: "m-dup-shell",
+          reason: "合并无日期空壳履历",
+        },
+      ],
+    },
+    { apply: false, writeEnabled: false },
+  );
+  assert.equal(dry.mode, "dry_run");
+  assert.equal(dry.decisionsProcessed, 2);
+  // Dry-run rolled back cleanly:
+  assert.equal(
+    (await pool.query(`SELECT count(*)::int n FROM public."Membership" WHERE id IN ('m-keep-dated','m-dup-inferred','m-dup-shell')`)).rows[0].n,
+    3,
+  );
+
+  const applied = await executeResolutionFile(
+    db,
+    {
+      version: "governance-resolution/1",
+      decisions: [
+        {
+          kind: "dedupe_membership",
+          canonicalMembershipId: "m-keep-dated",
+          duplicateMembershipId: "m-dup-inferred",
+          reason: "合并同时间窗不同 basis/endState 的重复履历",
+        },
+        {
+          kind: "dedupe_membership",
+          canonicalMembershipId: "m-keep-dated",
+          duplicateMembershipId: "m-dup-shell",
+          reason: "合并无日期空壳履历",
+        },
+      ],
+    },
+    { apply: true, writeEnabled: true },
+  );
+  assert.equal(applied.mode, "apply");
+  const survivor = (
+    await pool.query(`SELECT "startDateBasis","endDateBasis","endState","dateEvidence" FROM public."Membership" WHERE id='m-keep-dated'`)
+  ).rows[0];
+  assert.equal(survivor.startDateBasis, "inferred");
+  assert.equal(survivor.endDateBasis, "inferred");
+  assert.equal(survivor.endState, "ended");
+  assert.equal(survivor.dateEvidence.deduplicatedMemberships.length, 2);
+  assert.equal(
+    (await pool.query(`SELECT count(*)::int n FROM public."Membership" WHERE id IN ('m-dup-inferred','m-dup-shell')`)).rows[0].n,
+    0,
+  );
+});

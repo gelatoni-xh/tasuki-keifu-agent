@@ -34,6 +34,9 @@ import {
   normalizePersonDisplayNameJa,
   normalizeSearchName,
   isMembershipOrganizationType,
+  pickStrongerBasis,
+  pickStrongerEndState,
+  planMembershipDeduplication,
   shouldUpdatePB,
   stableId,
 } from "./rules.js";
@@ -834,21 +837,16 @@ export function deduplicateMemberships(batchId: string, state: MembershipWork): 
   const work = structuredClone(state), out = work.result;
   const all = new Map(work.memberships.map(m => [m.id, m]));
   const affected = new Set(work.affectedPersonIds);
-  const buckets = new Map<string, Membership[]>();
-  for (const m of all.values()) {
-    if (!affected.has(m.personId)) continue;
-    const key = fingerprint([m.personId, m.organizationId, m.type, m.role, m.faculty, m.department, m.cohort,
-      m.startDate, m.endDate, m.startYear, m.endYear, m.startBasis, m.endBasis, m.endState, m.exclusivityGroup]);
-    buckets.set(key, [...(buckets.get(key) ?? []), m]);
-  }
-  for (const records of buckets.values()) {
-    if (records.length < 2) continue;
-    const [keep, ...duplicates] = records.sort((a, b) => Number(!!b.evidence) - Number(!!a.evidence) || a.id.localeCompare(b.id));
+  const affectedRecords = [...all.values()].filter(m => affected.has(m.personId));
+  for (const { keep, duplicates } of planMembershipDeduplication(affectedRecords)) {
     for (const duplicate of duplicates) {
+      keep.startBasis = pickStrongerBasis(keep.startBasis, duplicate.startBasis);
+      keep.endBasis = pickStrongerBasis(keep.endBasis, duplicate.endBasis);
+      keep.endState = pickStrongerEndState(keep.endState, duplicate.endState);
       out.changes.push(change(batchId, `delete_membership:${duplicate.id}`,
         { kind: "delete_membership", membershipId: duplicate.id, personId: keep.personId,
           organizationId: keep.organizationId, retainedId: keep.id },
-        "membership", "规范人物下相同组织、关系、角色及时间的重复履历去重",
+        "membership", "规范人物下相同组织、关系、角色及兼容时间窗的重复履历去重",
         duplicate.updatedAt ? { [`membership:${duplicate.id}`]: duplicate.updatedAt } : {}));
       keep.evidence = { ...keep.evidence, deduplicatedMemberships: [
         ...((keep.evidence?.deduplicatedMemberships as unknown[]) ?? []), duplicate,

@@ -8,6 +8,8 @@ import {
   markMillis,
   normalizeName,
   normalizePersonDisplayNameJa,
+  pickStrongerBasis,
+  pickStrongerEndState,
   stableId,
 } from "./rules.js";
 import { mergeEntities } from "./writer.js";
@@ -108,6 +110,22 @@ const bindRaceResultOrganizationDecisionSchema = z
   })
   .strict();
 
+const dedupeMembershipDecisionSchema = z
+  .object({
+    kind: z.literal("dedupe_membership"),
+    canonicalMembershipId: z.string().min(1),
+    duplicateMembershipId: z.string().min(1),
+    reason: z.string().min(1),
+    evidence: z.array(evidenceSchema).default([]),
+    findingIds: z.array(z.string().uuid()).default([]),
+    findingKeys: z.array(findingRefSchema).default([]),
+  })
+  .strict()
+  .refine(
+    (d) => d.canonicalMembershipId !== d.duplicateMembershipId,
+    "dedupe_membership requires distinct canonicalMembershipId and duplicateMembershipId",
+  );
+
 const resolveFindingDecisionSchema = z
   .object({
     kind: z.literal("resolve_finding"),
@@ -128,6 +146,7 @@ export const resolutionDecisionSchema = z.discriminatedUnion("kind", [
   mergeOrganizationDecisionSchema,
   bindRaceResultPersonDecisionSchema,
   bindRaceResultOrganizationDecisionSchema,
+  dedupeMembershipDecisionSchema,
   resolveFindingDecisionSchema,
 ]);
 
@@ -613,6 +632,106 @@ export async function executeResolutionFile(
                 evidence: decision.evidence,
                 reasonNote: file.reasonNote,
               },
+            });
+            break;
+          }
+          case "dedupe_membership": {
+            const locked = (
+              await c.query(
+                'SELECT * FROM public."Membership" WHERE id=ANY($1::text[]) ORDER BY id FOR UPDATE',
+                [[decision.canonicalMembershipId, decision.duplicateMembershipId]],
+              )
+            ).rows;
+            const canonical = locked.find((r) => r.id === decision.canonicalMembershipId);
+            const duplicate = locked.find((r) => r.id === decision.duplicateMembershipId);
+            if (!canonical) {
+              throw new Error(`Canonical Membership not found: ${decision.canonicalMembershipId}`);
+            }
+            if (!duplicate) {
+              throw new Error(`Duplicate Membership not found: ${decision.duplicateMembershipId}`);
+            }
+            if (
+              canonical.personId !== duplicate.personId ||
+              canonical.organizationId !== duplicate.organizationId ||
+              canonical.type !== duplicate.type ||
+              (canonical.role ?? "athlete") !== (duplicate.role ?? "athlete")
+            ) {
+              throw new Error(
+                `Membership mismatch for dedupe_membership: ${decision.canonicalMembershipId} vs ${decision.duplicateMembershipId}`,
+              );
+            }
+            const mergedStartBasis = pickStrongerBasis(canonical.startDateBasis, duplicate.startDateBasis);
+            const mergedEndBasis = pickStrongerBasis(canonical.endDateBasis, duplicate.endDateBasis);
+            const mergedEndState = pickStrongerEndState(canonical.endState, duplicate.endState);
+            const updated = (
+              await c.query(
+                `UPDATE public."Membership"
+                 SET "startDate"=COALESCE("startDate",$2),
+                     "endDate"=COALESCE("endDate",$3),
+                     "startYear"=COALESCE("startYear",$4),
+                     "endYear"=COALESCE("endYear",$5),
+                     faculty=COALESCE(faculty,$6),
+                     department=COALESCE(department,$7),
+                     cohort=COALESCE(cohort,$8),
+                     notes=COALESCE(notes,$9),
+                     "exclusivityGroup"=COALESCE("exclusivityGroup",$10),
+                     "sourceId"=COALESCE("sourceId",$11),
+                     "startDateBasis"=$12,
+                     "endDateBasis"=$13,
+                     "endState"=$14,
+                     "dateEvidence"=COALESCE("dateEvidence",'{}'::jsonb)||jsonb_build_object('deduplicatedMemberships',COALESCE("dateEvidence"->'deduplicatedMemberships','[]'::jsonb)||jsonb_build_array($15::jsonb)),
+                     "updatedAt"=clock_timestamp()
+                 WHERE id=$1
+                 RETURNING *`,
+                [
+                  decision.canonicalMembershipId,
+                  duplicate.startDate ?? null,
+                  duplicate.endDate ?? null,
+                  duplicate.startYear ?? null,
+                  duplicate.endYear ?? null,
+                  duplicate.faculty ?? null,
+                  duplicate.department ?? null,
+                  duplicate.cohort ?? null,
+                  duplicate.notes ?? null,
+                  duplicate.exclusivityGroup ?? null,
+                  duplicate.sourceId ?? null,
+                  mergedStartBasis,
+                  mergedEndBasis,
+                  mergedEndState,
+                  JSON.stringify(duplicate),
+                ],
+              )
+            ).rows[0];
+            await c.query('DELETE FROM public."Membership" WHERE id=$1', [
+              decision.duplicateMembershipId,
+            ]);
+            await c.query('DELETE FROM public."PlayerRelationCache" WHERE "personId"=$1', [
+              canonical.personId,
+            ]);
+            await c.query('UPDATE public."Person" SET "updatedAt"=clock_timestamp() WHERE id=$1', [
+              canonical.personId,
+            ]);
+            businessMutated = true;
+            details = {
+              canonicalMembershipId: decision.canonicalMembershipId,
+              deletedMembershipId: decision.duplicateMembershipId,
+              personId: canonical.personId,
+              organizationId: canonical.organizationId,
+              startDateBasis: mergedStartBasis,
+              endDateBasis: mergedEndBasis,
+              endState: mergedEndState,
+            };
+            auditId = await writeAudit(c, {
+              entityType: "Membership",
+              entityId: decision.canonicalMembershipId,
+              action: "merge",
+              reasonType: "entity_merge",
+              reasonNote: decision.reason,
+              actorId: file.actorId,
+              oldValue: { canonical, duplicate },
+              newValue: updated,
+              sourceId: updated.sourceId ?? null,
+              metadata: { evidence: decision.evidence, reasonNote: file.reasonNote },
             });
             break;
           }
