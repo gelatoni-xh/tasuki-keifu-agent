@@ -19,6 +19,7 @@ import {
 import {
   isDnsRow,
   isFormalOrganizationType,
+  isOrganizationAbbreviationRecallMatch,
   isPersonRecallMatch,
   isStrictPersonNameMatch,
   academicWindow,
@@ -217,6 +218,7 @@ export async function normalizeOrganizations(
         (o) =>
           (o.slug === org.slug ||
             [o.nameJa, ...(o.aliases ?? [])].some(n => (normalizeName(n).startsWith(name.slice(0, 2)) ||
+              isOrganizationAbbreviationRecallMatch(org.name, n, o.type) ||
               (recallContains && name.length >= 2 && normalizeName(n).includes(name))))) &&
           (org.type === "unknown" || o.type === org.type),
       );
@@ -702,6 +704,8 @@ export async function normalizePeople(
               id,
               slug: row.slug ?? `person-${id}`,
               displayNameJa: normalizePersonDisplayNameJa(row.name),
+              displayNameKana: row.kana,
+              displayNameRoman: row.roman,
               birthDate: row.birthDate,
             },
           },

@@ -195,6 +195,55 @@ class ResearchDiagnosticError extends Error {
   }
 }
 
+type OutputMessageItem = {
+  type?: string;
+  phase?: string;
+  content?: Array<{
+    type: string;
+    text?: string;
+    annotations?: Array<{ url?: string }>;
+  }>;
+};
+
+/**
+ * Extract candidate JSON payloads from a Responses API `output` array.
+ * Reasoning/tool-use models frequently emit intermediate commentary messages
+ * before `web_search_call` items and place the schema-conforming JSON in the
+ * final message (`phase === "final_answer"` or the last non-commentary message).
+ * Try those first before falling back to concatenating all messages.
+ */
+export function extractResearchOutputCandidates(output: OutputMessageItem[] = []): {
+  candidates: string[];
+  allText: string;
+  refusalCount: number;
+} {
+  const messages = output.filter((o) => o.type === "message");
+  const textOf = (items: OutputMessageItem[]) =>
+    items
+      .flatMap((o) => o.content ?? [])
+      .filter((c) => c.type === "output_text")
+      .map((c) => c.text ?? "")
+      .join("");
+  const refusalCount = messages
+    .flatMap((o) => o.content ?? [])
+    .filter((c) => c.type === "refusal").length;
+  const allText = textOf(messages);
+  const candidates: string[] = [];
+  const pushUnique = (value: string) => {
+    const trimmed = value.trim();
+    if (trimmed && !candidates.includes(trimmed)) candidates.push(trimmed);
+  };
+  const finalMessages = messages.filter((m) => m.phase === "final_answer");
+  if (finalMessages.length) pushUnique(textOf(finalMessages));
+  if (messages.length > 1) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].phase !== "commentary") pushUnique(textOf([messages[i]]));
+    }
+  }
+  pushUnique(allText);
+  return { candidates, allText, refusalCount };
+}
+
 function responseIdentifier(value: string | null) {
   return value && value.length <= 200 && /^[\w./:+-]+$/.test(value) ? value : undefined;
 }
@@ -392,29 +441,25 @@ export function createResearcher(config: ResearchConfig): Researcher {
         diagnostic = { phase: "response_decode", code: "response_not_completed", upstream: upstreamDiagnostic(data, secrets) };
         return stop(`research_response_${data.status ?? "failed"}`, metrics);
       }
-      const content = (data.output ?? [])
-        .filter((o) => o.type === "message")
-        .flatMap(
-          (o) =>
-            (o.content as Array<{
-              type: string;
-              text?: string;
-              annotations?: Array<{ url?: string }>;
-            }>) ?? [],
-        );
       outputTypes = (data.output ?? []).map((item) => typeof item.type === "string" ? item.type.slice(0, 80) : "unknown").slice(0, 20);
-      const raw = content
-        .filter((c) => c.type === "output_text")
-        .map((c) => c.text ?? "")
-        .join("");
-      outputTextLength = raw.length;
-      refusalCount = content.filter((c) => c.type === "refusal").length;
+      const extracted = extractResearchOutputCandidates((data.output ?? []) as OutputMessageItem[]);
+      outputTextLength = extracted.allText.length;
+      refusalCount = extracted.refusalCount;
       phase = "output_json";
       let parsed: unknown;
-      try {
-        parsed = JSON.parse(raw);
-      } catch (error) {
-        diagnostic = errorDiagnostic(error, phase);
+      let lastParseError: unknown;
+      let parsedOk = false;
+      for (const candidate of extracted.candidates) {
+        try {
+          parsed = JSON.parse(candidate);
+          parsedOk = true;
+          break;
+        } catch (error) {
+          lastParseError = error;
+        }
+      }
+      if (!parsedOk) {
+        diagnostic = errorDiagnostic(lastParseError ?? new SyntaxError("Empty research output"), phase);
         return stop("research_unusable_response", metrics);
       }
       // 批量答案还会由 graph 按 itemKey 再校验，防止跨对象引用或漏项。

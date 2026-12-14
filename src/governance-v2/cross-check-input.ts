@@ -1,6 +1,11 @@
 import type { BatchInput, Context, Resolution } from "./contracts.js";
 import type { NormalizationState } from "./normalization.js";
-import { isPersonRecallMatch, normalizeName, normalizeOrganizationName } from "./rules.js";
+import {
+  isOrganizationAbbreviationRecallMatch,
+  isPersonRecallMatch,
+  normalizeName,
+  normalizeOrganizationName,
+} from "./rules.js";
 
 // Relevance is recall, never an identity verdict: retain conflicting same-name
 // people and every candidate already considered by the normalization stages.
@@ -45,7 +50,9 @@ export function buildCrossCheckInput(input: BatchInput, ctx: Context,
     const name = normalizeName(org.name);
     const candidates = ctx.organizations.filter(o =>
       (org.type === "unknown" || o.type === "unknown" || o.type === org.type) &&
-      ([o.nameJa, ...(o.aliases ?? [])].some(n => normalizeOrganizationName(n) === normalizeOrganizationName(org.name)) ||
+      ([o.nameJa, ...(o.aliases ?? [])].some(n =>
+          normalizeOrganizationName(n) === normalizeOrganizationName(org.name) ||
+          isOrganizationAbbreviationRecallMatch(org.name, n, o.type)) ||
         (!!org.slug && o.slug === org.slug) || (!!name && normalizeName(o.nameJa).startsWith(name.slice(0, 2)))));
     candidates.forEach(o => organizationIds.add(o.id));
     return { ...org, evidenceRef: `source:${org.key}`, provisionalOrganizationId: resolution.organizationMap[org.key], candidateIds: candidates.map(o => o.id) };

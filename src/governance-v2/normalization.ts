@@ -6,7 +6,7 @@ import { normalizeOrganizations, normalizePeople } from "./agents.js";
 import type { Researcher, ResearchOutcome, ResearchRequest } from "./research.js";
 import { batchAnswerSchema, crossAnswerSchema } from "./research.js";
 import { buildCrossCheckInput } from "./cross-check-input.js";
-import { normalizeName } from "./rules.js";
+import { isOrganizationAbbreviationRecallMatch, normalizeName } from "./rules.js";
 import { mapWithConcurrency } from "./config.js";
 
 export const NORMALIZATION_POLICY_VERSION = "whole-group-cross-check/11";
@@ -421,7 +421,9 @@ export async function adjudicate(input: BatchInput, ctx: Context, state: Normali
     // Independent organization-only evidence. No tentative person assignments are supplied.
     const candidates = ctx.organizations.filter(o =>
       (org.type === "unknown" || o.type === "unknown" || o.type === org.type) &&
-      [o.nameJa, ...(o.aliases ?? [])].some(n => normalizeName(n).slice(0, 2) === normalizeName(org.name).slice(0, 2)));
+      [o.nameJa, ...(o.aliases ?? [])].some(n =>
+        normalizeName(n).slice(0, 2) === normalizeName(org.name).slice(0, 2) ||
+        isOrganizationAbbreviationRecallMatch(org.name, n, o.type)));
     return { kind: "organization_identity", subjectRef: key, question: "组织独立证据裁决",
       context: { input: org, candidates }, allowedIds: candidates.map(o => o.id),
       providedEvidence: [{ sourceId: input.sourceId, sourceKey: org.sourceKey ?? key }] };

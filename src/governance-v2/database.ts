@@ -11,6 +11,7 @@ import {
   normalizeName,
   normalizeOrganizationName,
   normalizeSearchName,
+  organizationAbbreviationLikePattern,
 } from "./rules.js";
 import {
   manifestSchema,
@@ -496,9 +497,17 @@ export class GovernanceDB {
         normalizeOrganizationName(o.name),
       );
       const orgRawNames = input.organizations.map((o) => normalizeName(o.name));
+      const orgAbbrPatterns = [
+        ...new Set(
+          input.organizations
+            .map((o) => organizationAbbreviationLikePattern(o.name, o.type))
+            .filter((p): p is string => !!p),
+        ),
+      ];
       const orgRows = (
         await c.query(
           `SELECT o.*, COALESCE((SELECT array_agg(n.value) FROM public."NameVariant" n WHERE n."organizationId"=o.id),'{}') AS aliases FROM public."Organization" o WHERE ${sqlOrgNorm('o."nameJa"')}=ANY($1::text[]) OR ${sqlOrgNorm('COALESCE(o."shortName",\'\')')}=ANY($1::text[]) OR LEFT(normalize(o."nameJa",NFKC),2)=ANY($3::text[]) OR o.slug=ANY($4::text[]) OR o.id=ANY($2::text[]) OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."organizationId"=o.id AND (${sqlOrgNorm("n.value")}=ANY($1::text[]) OR LEFT(normalize(n.value,NFKC),2)=ANY($3::text[])))
+          OR (o.type IN ('university','high_school') AND cardinality($7::text[]) > 0 AND (${sqlOrgNorm('o."nameJa"')} LIKE ANY($7::text[]) OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."organizationId"=o.id AND ${sqlOrgNorm("n.value")} LIKE ANY($7::text[]))))
           OR ($5::boolean AND EXISTS(SELECT 1 FROM unnest($6::text[]) label
             WHERE length(label)>=2 AND (strpos(lower(regexp_replace(normalize(o."nameJa",NFKC),'[[:space:]・･]','','g')),label)>0
               OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."organizationId"=o.id
@@ -516,6 +525,7 @@ export class GovernanceDB {
             input.organizations.map((o) => o.slug).filter(Boolean),
             membershipOrganizations,
             orgRawNames,
+            orgAbbrPatterns,
           ],
         )
       ).rows;

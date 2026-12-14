@@ -45,6 +45,44 @@ export const normalizeOrganizationName = (s: string) =>
     .replace(/大学$/u, "大")
     .replace(/付属/gu, "附属");
 
+/**
+ * Recall-only matcher for Japanese school abbreviations such as
+ * 明大 -> 明治大学, 立大 -> 立教大学, 拓大 -> 拓殖大学, 東国大 -> 東京国際大学,
+ * 市船橋 -> 市立船橋高校. Never loosens deterministic auto-matching.
+ */
+export function isOrganizationAbbreviationRecallMatch(
+  inputName: string,
+  candidateName: string,
+  organizationType?: string,
+): boolean {
+  if (!["university", "high_school"].includes(organizationType ?? "")) return false;
+  const needle = normalizeOrganizationName(inputName);
+  const haystack = normalizeOrganizationName(candidateName);
+  if (needle.length < 2 || haystack.length <= needle.length) return false;
+  const nChars = [...needle];
+  const hChars = [...haystack];
+  if (nChars[0] !== hChars[0]) return false;
+  let hi = 1;
+  for (let ni = 1; ni < nChars.length; ni++) {
+    const found = hChars.indexOf(nChars[ni], hi);
+    if (found === -1) return false;
+    hi = found + 1;
+  }
+  return true;
+}
+
+export function organizationAbbreviationLikePattern(
+  inputName: string,
+  organizationType?: string,
+): string | undefined {
+  if (!["university", "high_school"].includes(organizationType ?? "")) return undefined;
+  const needle = normalizeOrganizationName(inputName);
+  const chars = [...needle];
+  if (chars.length < 2) return undefined;
+  const escaped = chars.map((ch) => ch.replace(/[\\%_]/g, "\\$&"));
+  return `${escaped.join("%")}%`;
+}
+
 // Only organizations with a stable school or corporate-team identity can
 // create a Membership from a race representation. Clubs, companies,
 // prefecture selections and unknown labels remain race-result metadata.

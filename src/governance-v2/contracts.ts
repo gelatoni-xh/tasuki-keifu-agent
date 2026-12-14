@@ -200,6 +200,7 @@ export type Person = {
   slug: string;
   displayNameJa: string;
   displayNameKana?: string | null;
+  displayNameRoman?: string | null;
   birthDate?: string | null;
   hometown?: string | null;
   registeredPrefecture?: string | null;
