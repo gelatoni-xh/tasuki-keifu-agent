@@ -57,7 +57,7 @@ node --import tsx src/governance-v2/cli.ts resolve decisions.json           # �
 node --import tsx src/governance-v2/cli.ts resolve decisions.json --apply   # 需 GOVERNANCE_WRITE_ENABLED=true
 ```
 
-`adapt` 将既有 `RaceImportPayload` 转成受校验的 manifest，不执行写入。先用 `dry_run` 检查计划和报告。只有在计划经过审核、数据库和写入开关已正确配置后，才提交 `apply`。失败任务必须先检查原因，再显式 `retry`；同一个赛事任务中的后续批次会在前序批次失败时停止。`resolve` 用于人工复核 unresolved Finding 后执行受控事务回放（支持 `merge_person`、`merge_organization`、`bind_race_result_person`、`bind_race_result_organization`、`resolve_finding`，自动去重完全一致的 `Membership`、写 `AuditLog`、刷新批次/任务汇总状态并失效缓存）。
+`adapt` 将既有 `RaceImportPayload` 转成受校验的 manifest，不执行写入。先用 `dry_run` 检查计划和报告。只有在计划经过审核、数据库和写入开关已正确配置后，才提交 `apply`。失败任务必须先检查原因，再显式 `retry`；同一个赛事任务中的后续批次会在前序批次失败时停止。`resolve` 用于人工复核 unresolved Finding 后执行受控事务回放（支持 `create_person`、`merge_person`、`merge_organization`、`bind_race_result_person`、`bind_race_result_organization`、`dedupe_membership`、`resolve_finding`，自动去重完全一致的 `Membership`、写 `AuditLog`、刷新批次/任务汇总状态并失效缓存）。
 
 邮件服务运维命令：
 

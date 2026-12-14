@@ -126,12 +126,41 @@ const dedupeMembershipDecisionSchema = z
     "dedupe_membership requires distinct canonicalMembershipId and duplicateMembershipId",
   );
 
+const createPersonDecisionSchema = z
+  .object({
+    kind: z.literal("create_person"),
+    displayNameJa: z.string().min(1),
+    displayNameKana: z.string().min(1).optional(),
+    displayNameRoman: z.string().min(1).optional(),
+    displayNameZh: z.string().min(1).optional(),
+    displayNameEn: z.string().min(1).optional(),
+    birthDate: z.iso.date().optional(),
+    hometown: z.string().min(1).optional(),
+    registeredPrefecture: z.string().min(1).optional(),
+    addNameVariants: z.array(z.string().min(1)).default([]),
+    sourceId: z.string().min(1).optional(),
+    sourceMappingKey: z.string().min(1).optional(),
+    sourceMappingType: z
+      .enum(["person", "governance_person_observation"])
+      .default("person"),
+    sourceUrl: z.url().optional(),
+    reason: z.string().min(1),
+    evidence: z.array(evidenceSchema).min(1),
+    findingIds: z.array(z.string().uuid()).default([]),
+    findingKeys: z.array(findingRefSchema).default([]),
+  })
+  .strict()
+  .refine(
+    (d) => !d.sourceMappingKey || Boolean(d.sourceId),
+    "create_person with sourceMappingKey requires sourceId",
+  );
+
 const resolveFindingDecisionSchema = z
   .object({
     kind: z.literal("resolve_finding"),
     findingIds: z.array(z.string().uuid()).default([]),
     findingKeys: z.array(findingRefSchema).default([]),
-    resolutionStatus: z.enum(["resolved", "ignored"]).default("resolved"),
+    resolutionStatus: z.enum(["resolved", "informational", "ignored"]).default("resolved"),
     reason: z.string().min(1),
     evidence: z.array(evidenceSchema).default([]),
   })
@@ -142,6 +171,7 @@ const resolveFindingDecisionSchema = z
   );
 
 export const resolutionDecisionSchema = z.discriminatedUnion("kind", [
+  createPersonDecisionSchema,
   mergePersonDecisionSchema,
   mergeOrganizationDecisionSchema,
   bindRaceResultPersonDecisionSchema,
@@ -184,7 +214,7 @@ async function markFindingsResolved(
   input: {
     findingIds: string[];
     findingKeys: Array<{ batchId: string; findingKey: string }>;
-    resolutionStatus: "resolved" | "ignored";
+    resolutionStatus: "resolved" | "informational" | "ignored";
     reason: string;
     evidence: Array<Record<string, unknown>>;
     actorId: string;
@@ -192,6 +222,9 @@ async function markFindingsResolved(
 ): Promise<{ resolvedIds: string[]; batchIds: string[] }> {
   const resolvedIds = new Set<string>();
   const batchIds = new Set<string>();
+  // Postgres finding_status CHECK permits ('resolved','unresolved','informational').
+  const dbStatus =
+    input.resolutionStatus === "ignored" ? "informational" : input.resolutionStatus;
   const patch = {
     manualResolution: {
       status: input.resolutionStatus,
@@ -210,7 +243,7 @@ async function markFindingsResolved(
            "detailsAndEvidence"=COALESCE("detailsAndEvidence",'{}'::jsonb)||$4::jsonb
        WHERE id=ANY($1::uuid[]) AND "resolutionStatus"='unresolved'
        RETURNING id,"batchId"`,
-      [input.findingIds, input.resolutionStatus, input.reason, JSON.stringify(patch)],
+      [input.findingIds, dbStatus, input.reason, JSON.stringify(patch)],
     );
     for (const row of res.rows) {
       resolvedIds.add(row.id);
@@ -226,7 +259,7 @@ async function markFindingsResolved(
            "detailsAndEvidence"=COALESCE("detailsAndEvidence",'{}'::jsonb)||$5::jsonb
        WHERE "batchId"=$1::uuid AND "findingKey"=$2 AND "resolutionStatus"='unresolved'
        RETURNING id,"batchId"`,
-      [ref.batchId, ref.findingKey, input.resolutionStatus, input.reason, JSON.stringify(patch)],
+      [ref.batchId, ref.findingKey, dbStatus, input.reason, JSON.stringify(patch)],
     );
     for (const row of res.rows) {
       resolvedIds.add(row.id);
@@ -370,6 +403,122 @@ export async function executeResolutionFile(
         let details: Record<string, unknown> = {};
 
         switch (decision.kind) {
+          case "create_person": {
+            const displayNameJa = normalizePersonDisplayNameJa(decision.displayNameJa);
+            const displayNameJaSearch = normalizeName(displayNameJa);
+            if (decision.sourceMappingKey && decision.sourceId) {
+              const existingRef = (
+                await c.query(
+                  `SELECT "personId" FROM public."SourceReference"
+                   WHERE "sourceId"=$1 AND "sourceEntityType"=$2 AND "sourceEntityKey"=$3 FOR UPDATE`,
+                  [decision.sourceId, decision.sourceMappingType, decision.sourceMappingKey],
+                )
+              ).rows[0];
+              if (existingRef?.personId) {
+                throw new Error(
+                  `SourceReference already mapped to person ${existingRef.personId}: ${decision.sourceId}:${decision.sourceMappingKey}`,
+                );
+              }
+            }
+            const personId =
+              decision.sourceId && decision.sourceMappingKey
+                ? stableId(decision.sourceId, "person", decision.sourceMappingKey)
+                : stableId(
+                    "manual_person",
+                    displayNameJaSearch,
+                    decision.birthDate ?? "",
+                    decision.displayNameKana ?? "",
+                    decision.displayNameRoman ?? "",
+                    decision.reason,
+                  );
+            const existingPerson = (
+              await c.query('SELECT id,"displayNameJa" FROM public."Person" WHERE id=$1 FOR UPDATE', [
+                personId,
+              ])
+            ).rows[0];
+            if (existingPerson) {
+              throw new Error(
+                `Person already exists for create_person target ID ${personId} (${existingPerson.displayNameJa})`,
+              );
+            }
+            const baseSlug = `person-${personId}`;
+            const slugCollision = (
+              await c.query('SELECT id FROM public."Person" WHERE slug=$1', [baseSlug])
+            ).rowCount;
+            const slug = slugCollision ? `${baseSlug}-${randomUUID().slice(0, 8)}` : baseSlug;
+            await c.query(
+              `INSERT INTO public."Person"
+               (id,slug,"displayNameJa","displayNameJaSearch","displayNameKana","displayNameRoman","displayNameZh","displayNameEn","birthDate",hometown,"registeredPrefecture","updatedAt")
+               VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,clock_timestamp())`,
+              [
+                personId,
+                slug,
+                displayNameJa,
+                displayNameJaSearch,
+                decision.displayNameKana ?? null,
+                decision.displayNameRoman ?? null,
+                decision.displayNameZh ?? null,
+                decision.displayNameEn ?? null,
+                decision.birthDate ?? null,
+                decision.hometown ?? null,
+                decision.registeredPrefecture ?? null,
+              ],
+            );
+            for (const rawVariant of decision.addNameVariants) {
+              const aliasValue = normalizePersonDisplayNameJa(rawVariant);
+              await c.query(
+                `INSERT INTO public."NameVariant" (id,value,type,"personId","sourceId","updatedAt")
+                 VALUES($1,$2,'media',$3,$4,clock_timestamp()) ON CONFLICT(id) DO NOTHING`,
+                [
+                  stableId("alias", "person", personId, normalizeName(aliasValue)),
+                  aliasValue,
+                  personId,
+                  decision.sourceId ?? null,
+                ],
+              );
+            }
+            if (decision.sourceMappingKey && decision.sourceId) {
+              await c.query(
+                `INSERT INTO public."SourceReference" (id,"sourceId","sourceEntityType","sourceEntityKey","personId","sourceUrl","updatedAt")
+                 VALUES($1,$2,$3,$4,$5,$6,clock_timestamp())
+                 ON CONFLICT("sourceId","sourceEntityType","sourceEntityKey") DO UPDATE
+                 SET "personId"=EXCLUDED."personId","sourceUrl"=COALESCE(EXCLUDED."sourceUrl",public."SourceReference"."sourceUrl"),"updatedAt"=clock_timestamp()`,
+                [
+                  stableId(decision.sourceId, decision.sourceMappingType, decision.sourceMappingKey),
+                  decision.sourceId,
+                  decision.sourceMappingType,
+                  decision.sourceMappingKey,
+                  personId,
+                  decision.sourceUrl ?? null,
+                ],
+              );
+            }
+            businessMutated = true;
+            details = {
+              personId,
+              slug,
+              displayNameJa,
+              sourceMappingKey: decision.sourceMappingKey ?? null,
+            };
+            auditId = await writeAudit(c, {
+              entityType: "Person",
+              entityId: personId,
+              action: "create",
+              reasonType: "source_correction",
+              reasonNote: decision.reason,
+              actorId: file.actorId,
+              newValue: {
+                ...details,
+                displayNameKana: decision.displayNameKana ?? null,
+                displayNameRoman: decision.displayNameRoman ?? null,
+                birthDate: decision.birthDate ?? null,
+                registeredPrefecture: decision.registeredPrefecture ?? null,
+              },
+              sourceId: decision.sourceId ?? null,
+              metadata: { evidence: decision.evidence, reasonNote: file.reasonNote },
+            });
+            break;
+          }
           case "merge_person": {
             const merged = await mergeEntities(c, {
               kind: "merge_person",
