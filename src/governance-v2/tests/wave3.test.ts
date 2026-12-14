@@ -726,6 +726,13 @@ test("#18 resolutionFileSchema validates all 5 decision types and rejects invali
         reason: "确认正式所属",
       },
       {
+        kind: "dedupe_membership",
+        canonicalMembershipId: "m1",
+        duplicateMembershipId: "m2",
+        reason: "折叠同人同组织重复履历",
+        findingIds: ["11111111-1111-4111-8111-111111111111"],
+      },
+      {
         kind: "resolve_finding",
         findingIds: ["11111111-1111-4111-8111-111111111111"],
         resolutionStatus: "ignored",
@@ -733,7 +740,21 @@ test("#18 resolutionFileSchema validates all 5 decision types and rejects invali
       },
     ],
   });
-  assert.equal(valid.decisions.length, 5);
+  assert.equal(valid.decisions.length, 6);
+
+  assert.throws(() =>
+    resolutionFileSchema.parse({
+      version: "governance-resolution/1",
+      decisions: [
+        {
+          kind: "dedupe_membership",
+          canonicalMembershipId: "m1",
+          duplicateMembershipId: "m1",
+          reason: "自折叠非法",
+        },
+      ],
+    }),
+  );
 
   assert.throws(() =>
     resolutionFileSchema.parse({

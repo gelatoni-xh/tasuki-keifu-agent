@@ -4,10 +4,15 @@ import type { PoolClient } from "pg";
 import { RULE_VERSION, type Change, type Operation, type Plan } from "./contracts.js";
 import { GovernanceDB, iso, StalePlanError, type Task } from "./database.js";
 import {
+  canFoldMembershipDuplicate,
   markMillis,
   normalizeName,
   normalizePersonDisplayNameJa,
+  pickStrongerBasis,
+  pickStrongerEndState,
+  planMembershipDeduplication,
   stableId,
+  type MembershipDedupLike,
 } from "./rules.js";
 
 const tables = {
@@ -230,18 +235,27 @@ export class BusinessWriter {
         )).rows[0];
         const retained = (await c.query(
           'SELECT * FROM public."Membership" WHERE id=$1 FOR UPDATE', [op.retainedId],
-        )).rows[0];
-        const fields = ["personId", "organizationId", "type", "role", "faculty", "department", "cohort", "startDate", "endDate", "startYear", "endYear",
-          "startDateBasis", "endDateBasis", "endState", "exclusivityGroup"];
-        const duplicate = before as Record<string, unknown> | undefined;
+        )).rows[0] as (Record<string, unknown> & MembershipDedupLike) | undefined;
+        const duplicate = before as (Record<string, unknown> & MembershipDedupLike) | undefined;
         if (!duplicate || !retained || duplicate.personId !== op.personId ||
             duplicate.organizationId !== op.organizationId ||
-            fields.some(k => JSON.stringify(duplicate[k]) !== JSON.stringify(retained[k])))
+            !canFoldMembershipDuplicate(retained, duplicate))
           throw new StalePlanError(`membership:${op.membershipId}`);
-        // Preserve both source footprints on the surviving record and in the audit.
+        // Preserve stronger metadata & both source footprints on the surviving record and in the audit.
+        const mergedStartBasis = pickStrongerBasis(retained.startDateBasis, duplicate.startDateBasis);
+        const mergedEndBasis = pickStrongerBasis(retained.endDateBasis, duplicate.endDateBasis);
+        const mergedEndState = pickStrongerEndState(retained.endState, duplicate.endState);
+        const mergedNotes = retained.notes ?? duplicate.notes ?? null;
         await c.query(
-          `UPDATE public."Membership" SET "dateEvidence"=COALESCE("dateEvidence",'{}'::jsonb)||jsonb_build_object('deduplicatedMemberships',COALESCE("dateEvidence"->'deduplicatedMemberships','[]'::jsonb)||jsonb_build_array($2::jsonb)),"updatedAt"=clock_timestamp() WHERE id=$1`,
-          [op.retainedId, JSON.stringify(duplicate)],
+          `UPDATE public."Membership"
+           SET "startDateBasis"=$3,
+               "endDateBasis"=$4,
+               "endState"=$5,
+               notes=$6,
+               "dateEvidence"=COALESCE("dateEvidence",'{}'::jsonb)||jsonb_build_object('deduplicatedMemberships',COALESCE("dateEvidence"->'deduplicatedMemberships','[]'::jsonb)||jsonb_build_array($2::jsonb)),
+               "updatedAt"=clock_timestamp()
+           WHERE id=$1`,
+          [op.retainedId, JSON.stringify(duplicate), mergedStartBasis, mergedEndBasis, mergedEndState, mergedNotes],
         );
         await c.query('DELETE FROM public."Membership" WHERE id=$1', [op.membershipId]);
         break;
@@ -500,41 +514,34 @@ export async function deduplicateEntityMemberships(
       `SELECT * FROM public."Membership" WHERE "${column}"=$1 ORDER BY "createdAt" ASC, id ASC FOR UPDATE`,
       [entityId],
     )
-  ).rows;
-  const fields = [
-    "personId",
-    "organizationId",
-    "type",
-    "role",
-    "faculty",
-    "department",
-    "cohort",
-    "startDate",
-    "endDate",
-    "startYear",
-    "endYear",
-    "startDateBasis",
-    "endDateBasis",
-    "endState",
-    "exclusivityGroup",
-  ];
-  const seen = new Map<string, Record<string, unknown>>();
+  ).rows as Array<Record<string, unknown> & MembershipDedupLike>;
   const removed: Array<{ deletedId: string; retainedId: string }> = [];
-  for (const row of rows) {
-    const sig = JSON.stringify(fields.map((k) => row[k] ?? null));
-    const retained = seen.get(sig);
-    if (!retained) {
-      seen.set(sig, row);
-      continue;
+  for (const { keep, duplicates } of planMembershipDeduplication(rows)) {
+    const retainedId = String(keep.id);
+    let mergedStartBasis = keep.startDateBasis;
+    let mergedEndBasis = keep.endDateBasis;
+    let mergedEndState = keep.endState;
+    let mergedNotes = keep.notes ?? null;
+    for (const duplicate of duplicates) {
+      const deletedId = String(duplicate.id);
+      mergedStartBasis = pickStrongerBasis(mergedStartBasis, duplicate.startDateBasis);
+      mergedEndBasis = pickStrongerBasis(mergedEndBasis, duplicate.endDateBasis);
+      mergedEndState = pickStrongerEndState(mergedEndState, duplicate.endState);
+      mergedNotes = mergedNotes ?? duplicate.notes ?? null;
+      await c.query(
+        `UPDATE public."Membership"
+         SET "startDateBasis"=$3,
+             "endDateBasis"=$4,
+             "endState"=$5,
+             notes=$6,
+             "dateEvidence"=COALESCE("dateEvidence",'{}'::jsonb)||jsonb_build_object('deduplicatedMemberships',COALESCE("dateEvidence"->'deduplicatedMemberships','[]'::jsonb)||jsonb_build_array($2::jsonb)),
+             "updatedAt"=clock_timestamp()
+         WHERE id=$1`,
+        [retainedId, JSON.stringify(duplicate), mergedStartBasis, mergedEndBasis, mergedEndState, mergedNotes],
+      );
+      await c.query('DELETE FROM public."Membership" WHERE id=$1', [deletedId]);
+      removed.push({ deletedId, retainedId });
     }
-    const retainedId = String(retained.id);
-    const deletedId = String(row.id);
-    await c.query(
-      `UPDATE public."Membership" SET "dateEvidence"=COALESCE("dateEvidence",'{}'::jsonb)||jsonb_build_object('deduplicatedMemberships',COALESCE("dateEvidence"->'deduplicatedMemberships','[]'::jsonb)||jsonb_build_array($2::jsonb)),"updatedAt"=clock_timestamp() WHERE id=$1`,
-      [retainedId, JSON.stringify(row)],
-    );
-    await c.query('DELETE FROM public."Membership" WHERE id=$1', [deletedId]);
-    removed.push({ deletedId, retainedId });
   }
   return removed;
 }

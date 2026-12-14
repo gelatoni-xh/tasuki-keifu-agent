@@ -664,7 +664,7 @@ test("identical membership duplicates produce executable deletion; dated separat
     data.rows = [data.rows[0]];
     ctx.memberships = ["m1", "m2"].map(id => ({
       id, personId: "pa", organizationId: "o1", organizationType: "high_school", type: "enrolled",
-      startDate: separate && id === "m2" ? "2021-04-01" : undefined,
+      startDate: separate ? (id === "m1" ? "2018-04-01" : "2021-04-01") : undefined,
       startBasis: "unknown", endBasis: "unknown", endState: "unknown",
     }));
     const result = await governMemberships("b", data, ctx,

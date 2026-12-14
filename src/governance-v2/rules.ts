@@ -484,6 +484,181 @@ export function membershipConflict(a: Membership, b: Membership): boolean {
 export function basis(value: unknown): Basis {
   return value === "source" || value === "inferred" ? value : "unknown";
 }
+export type MembershipEndState = "unknown" | "ongoing" | "ended";
+export function normalizeEndState(value: unknown): MembershipEndState {
+  return value === "ongoing" || value === "ended" ? value : "unknown";
+}
+export type MembershipDedupLike = {
+  id: string;
+  personId: string;
+  organizationId: string;
+  type: string;
+  role?: string | null;
+  faculty?: string | null;
+  department?: string | null;
+  cohort?: string | null;
+  exclusivityGroup?: string | null;
+  startDate?: string | Date | null;
+  endDate?: string | Date | null;
+  startYear?: number | null;
+  endYear?: number | null;
+  startBasis?: string | null;
+  endBasis?: string | null;
+  startDateBasis?: string | null;
+  endDateBasis?: string | null;
+  endState?: string | null;
+  notes?: string | null;
+  evidence?: Record<string, unknown> | null;
+  dateEvidence?: Record<string, unknown> | null;
+};
+export function normMembershipDate(value: string | Date | null | undefined): string | null {
+  if (value instanceof Date) return value.toISOString().slice(0, 10);
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed ? trimmed.slice(0, 10) : null;
+  }
+  return null;
+}
+export function membershipBasisRank(value: unknown): number {
+  const b = basis(value);
+  return b === "source" ? 2 : b === "inferred" ? 1 : 0;
+}
+export function pickStrongerBasis(a: unknown, b: unknown): Basis {
+  return membershipBasisRank(b) > membershipBasisRank(a) ? basis(b) : basis(a);
+}
+export function pickStrongerEndState(a: unknown, b: unknown): MembershipEndState {
+  const sa = normalizeEndState(a);
+  const sb = normalizeEndState(b);
+  if (sa !== "unknown") return sa;
+  return sb;
+}
+export function isMembershipDatelessShell(m: MembershipDedupLike): boolean {
+  return (
+    normMembershipDate(m.startDate) === null &&
+    normMembershipDate(m.endDate) === null &&
+    m.startYear == null &&
+    m.endYear == null &&
+    normalizeEndState(m.endState) === "unknown"
+  );
+}
+export function membershipStructuralKey(m: MembershipDedupLike): string {
+  return fingerprint([
+    m.personId,
+    m.organizationId,
+    m.type,
+    m.role ?? "athlete",
+    m.faculty ?? null,
+    m.department ?? null,
+    m.cohort ?? null,
+    m.exclusivityGroup ?? null,
+  ]);
+}
+export function membershipDateWindowKey(m: MembershipDedupLike): string {
+  return fingerprint([
+    normMembershipDate(m.startDate),
+    normMembershipDate(m.endDate),
+    m.startYear ?? null,
+    m.endYear ?? null,
+  ]);
+}
+function hasConflictingEndState(a: MembershipDedupLike, b: MembershipDedupLike): boolean {
+  const sa = normalizeEndState(a.endState);
+  const sb = normalizeEndState(b.endState);
+  return sa !== "unknown" && sb !== "unknown" && sa !== sb;
+}
+function hasConflictingNotes(a: MembershipDedupLike, b: MembershipDedupLike): boolean {
+  const na = typeof a.notes === "string" ? a.notes.trim() : "";
+  const nb = typeof b.notes === "string" ? b.notes.trim() : "";
+  return Boolean(na && nb && na !== nb);
+}
+export function canFoldMembershipDuplicate(
+  retained: MembershipDedupLike,
+  duplicate: MembershipDedupLike,
+): boolean {
+  if (retained.id === duplicate.id) return false;
+  if (membershipStructuralKey(retained) !== membershipStructuralKey(duplicate)) return false;
+  if (hasConflictingEndState(retained, duplicate)) return false;
+  if (hasConflictingNotes(retained, duplicate)) return false;
+  if (membershipDateWindowKey(retained) === membershipDateWindowKey(duplicate)) return true;
+  // A single dated membership may safely subsume a completely dateless legacy shell.
+  return !isMembershipDatelessShell(retained) && isMembershipDatelessShell(duplicate);
+}
+function membershipQualityCompare(a: MembershipDedupLike, b: MembershipDedupLike): number {
+  const aDated = Number(!isMembershipDatelessShell(a));
+  const bDated = Number(!isMembershipDatelessShell(b));
+  if (bDated !== aDated) return bDated - aDated;
+  const aState = Number(normalizeEndState(a.endState) !== "unknown");
+  const bState = Number(normalizeEndState(b.endState) !== "unknown");
+  if (bState !== aState) return bState - aState;
+  const aBasisScore =
+    membershipBasisRank(a.startBasis ?? a.startDateBasis) +
+    membershipBasisRank(a.endBasis ?? a.endDateBasis);
+  const bBasisScore =
+    membershipBasisRank(b.startBasis ?? b.startDateBasis) +
+    membershipBasisRank(b.endBasis ?? b.endDateBasis);
+  if (bBasisScore !== aBasisScore) return bBasisScore - aBasisScore;
+  const aNotes = Number(typeof a.notes === "string" && a.notes.trim().length > 0);
+  const bNotes = Number(typeof b.notes === "string" && b.notes.trim().length > 0);
+  if (bNotes !== aNotes) return bNotes - aNotes;
+  const aEv = Number(Boolean(a.evidence ?? a.dateEvidence));
+  const bEv = Number(Boolean(b.evidence ?? b.dateEvidence));
+  if (bEv !== aEv) return bEv - aEv;
+  return a.id.localeCompare(b.id);
+}
+export function planMembershipDeduplication<T extends MembershipDedupLike>(
+  records: T[],
+): Array<{ keep: T; duplicates: T[] }> {
+  const structuralBuckets = new Map<string, T[]>();
+  for (const m of records) {
+    const key = membershipStructuralKey(m);
+    structuralBuckets.set(key, [...(structuralBuckets.get(key) ?? []), m]);
+  }
+  const planned = new Map<string, { keep: T; duplicates: T[] }>();
+  const recordFold = (keep: T, dup: T) => {
+    const entry = planned.get(keep.id) ?? { keep, duplicates: [] };
+    entry.duplicates.push(dup);
+    planned.set(keep.id, entry);
+  };
+  for (const bucket of structuralBuckets.values()) {
+    if (bucket.length < 2) continue;
+    // Pass 1: fold identical date windows that differ only in basis/endState/source metadata.
+    const windowBuckets = new Map<string, T[]>();
+    for (const m of bucket) {
+      const wKey = membershipDateWindowKey(m);
+      windowBuckets.set(wKey, [...(windowBuckets.get(wKey) ?? []), m]);
+    }
+    const survivors: T[] = [];
+    for (const group of windowBuckets.values()) {
+      if (group.length === 1) {
+        survivors.push(group[0]);
+        continue;
+      }
+      const hasConflict = group.some((x, i) =>
+        group.slice(i + 1).some((y) => hasConflictingEndState(x, y) || hasConflictingNotes(x, y)),
+      );
+      if (hasConflict) {
+        survivors.push(...group);
+        continue;
+      }
+      const [keep, ...dups] = [...group].sort(membershipQualityCompare);
+      for (const dup of dups) recordFold(keep, dup);
+      survivors.push(keep);
+    }
+    // Pass 2: if exactly one distinct dated window exists in this structural bucket,
+    // fold any completely dateless shell rows into it. Never guess when >=2 dated windows exist.
+    const dated = survivors.filter((m) => !isMembershipDatelessShell(m));
+    const shells = survivors.filter((m) => isMembershipDatelessShell(m));
+    if (dated.length === 1 && shells.length > 0) {
+      const keep = dated[0];
+      for (const shell of shells) {
+        if (canFoldMembershipDuplicate(keep, shell)) {
+          recordFold(keep, shell);
+        }
+      }
+    }
+  }
+  return [...planned.values()];
+}
 export function shouldUpdatePB(
   incoming: number | null,
   reliability: number,

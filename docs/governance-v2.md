@@ -58,7 +58,7 @@ unitType 支持 leg/heat/group；sequence 非负且任务内唯一，按数字�
 PB 规则：准备 manifest 前须先核查大会要项/申明事项，**仅当赛事及对应组别确认具备官方公认记录资格（如 JAAF / WA / WRk 公认或要项明文认定）时才将当日有效完赛成绩填入 `row.pbs`；非公认赛、商业赛、报名表资格记录或未查实公认资格的赛事必须将 `row.pbs` 留空 `[]`**（Graph 不会自动鉴别具体赛事是否公认）。进入 Graph 后，身份已解决、同项目成绩可解析且来源可靠度至少为 3 时，空值补齐，已有可比较 PB 仅在新成绩更快时更新；不要求新来源评级不低于旧来源，也不因资料日期较旧拒绝更快成绩。同批多个候选只保留最快值。相同或更慢正常跳过；来源缺失或低于门槛、成绩无法解析、现有 PB 无法比较仍输出 unresolved。来源与变更审计照常保留。
 
 
-Membership 可填 grade、startDate/endDate、endState。日期格式 YYYY-MM-DD；endState 默认为 unknown；当前仍在所属中的关系使用 `endState=ongoing`，`endDate` 保持为空，不能把“截至现在”写成一个结束日期。来源行没有显式 `memberships` 时，已确认的初中、高中、大学和实业团组织也会由参赛组织生成一条 Membership 观察；没有日期时先写入空日期记录，再用已有不重叠履历推理可解释的时间窗口。Club、company、unknown、地方代表和选拔队不自动生成 Membership。DNS 不代表实际出场，但只要来源给出了已确认学校或实业团，仍进入 Membership 治理。普通职业团体/俱乐部不默认互斥；有明确业务依据时提供 exclusivityGroup=employment/team_registration。同一人物、同一组织、同一关系类型且时间和关系字段完全相同的重复 Membership 自动去重，不进入 unresolved；日期或关系字段不同的多段履历才升级复核。
+Membership 可填 grade、startDate/endDate、endState。日期格式 YYYY-MM-DD；endState 默认为 unknown；当前仍在所属中的关系使用 `endState=ongoing`，`endDate` 保持为空，不能把“截至现在”写成一个结束日期。来源行没有显式 `memberships` 时，已确认的初中、高中、大学和实业团组织也会由参赛组织生成一条 Membership 观察；没有日期时先写入空日期记录，再用已有不重叠履历推理可解释的时间窗口。Club、company、unknown、地方代表和选拔队不自动生成 Membership。DNS 不代表实际出场，但只要来源给出了已确认学校或实业团，仍进入 Membership 治理。普通职业团体/俱乐部不默认互斥；有明确业务依据时提供 exclusivityGroup=employment/team_registration。同一人物、同一组织、同一关系类型且结构字段一致的重复 Membership（包括同时间窗仅 `basis`/`endState` 存在强弱差异，或单时间窗与完全无日期空壳并存）会自动折叠去重并保留来源轨迹，不进入 unresolved；存在多段不同非空时间窗或冲突说明时才升级复核。人工清理既有重复履历可通过 `cli.ts resolve` 的 `dedupe_membership` 事务动作完成。
 
 ### 实业团身份归一规则（2026-11-18）
 

@@ -512,3 +512,50 @@ test("standalone web decisions reject foreign targets and missing evidence", asy
     foreign ? /foreign target/ : /missing URL\/quote evidence/);
   }
 });
+
+test("deduplicateMemberships folds same-window basis/endState diffs and subsumed dateless shells while preserving distinct multi-stint windows", async () => {
+  // 1. Same date window with differing startBasis/endBasis (inferred vs unknown) folds into the stronger record
+  {
+    const { input, ctx, res } = fixture();
+    ctx.memberships = [
+      mem({ id: "m-inferred", organizationId: "o", startDate: "2022-04-01", endDate: "2026-03-31", startYear: 2022, endYear: 2026, startBasis: "inferred", endBasis: "inferred", endState: "unknown" }),
+      mem({ id: "m-unknown", organizationId: "o", startDate: "2022-04-01", endDate: "2026-03-31", startYear: 2022, endYear: 2026, startBasis: "unknown", endBasis: "unknown", endState: "unknown" }),
+    ];
+    const result = await governMemberships("b", input, ctx, res, noResearch);
+    const deletes = result.changes.filter((c) => c.operation.kind === "delete_membership");
+    assert.equal(deletes.length, 1);
+    if (deletes[0].operation.kind !== "delete_membership") return assert.fail();
+    assert.equal(deletes[0].operation.membershipId, "m-unknown");
+    assert.equal(deletes[0].operation.retainedId, "m-inferred");
+    assert.equal(result.findings.some((f) => f.code === "membership_unresolved"), false);
+  }
+
+  // 2. Single dated window + dateless shell folds the shell into the dated record
+  {
+    const { input, ctx, res } = fixture();
+    ctx.memberships = [
+      mem({ id: "m-dated", organizationId: "o", startDate: "2020-04-01", endDate: "2023-03-31", startYear: 2020, endYear: 2023, startBasis: "unknown", endBasis: "unknown", endState: "unknown" }),
+      mem({ id: "m-shell", organizationId: "o", startDate: undefined, endDate: undefined, startYear: undefined, endYear: undefined, startBasis: "unknown", endBasis: "unknown", endState: "unknown" }),
+    ];
+    const result = await governMemberships("b", input, ctx, res, noResearch);
+    const deletes = result.changes.filter((c) => c.operation.kind === "delete_membership");
+    assert.equal(deletes.length, 1);
+    if (deletes[0].operation.kind !== "delete_membership") return assert.fail();
+    assert.equal(deletes[0].operation.membershipId, "m-shell");
+    assert.equal(deletes[0].operation.retainedId, "m-dated");
+    assert.equal(result.findings.some((f) => f.code === "membership_unresolved"), false);
+  }
+
+  // 3. Genuine multi-stint distinct date windows (+ optional shell) are NOT folded and still emit membership_unresolved
+  {
+    const { input, ctx, res } = fixture();
+    ctx.memberships = [
+      mem({ id: "m-stint1", organizationId: "o", startDate: "2018-04-01", endDate: "2021-03-31", startYear: 2018, endYear: 2021, startBasis: "source", endBasis: "source", endState: "ended" }),
+      mem({ id: "m-stint2", organizationId: "o", startDate: "2023-04-01", endDate: "2026-03-31", startYear: 2023, endYear: 2026, startBasis: "source", endBasis: "source", endState: "ongoing" }),
+      mem({ id: "m-shell", organizationId: "o", startDate: undefined, endDate: undefined, startYear: undefined, endYear: undefined, startBasis: "unknown", endBasis: "unknown", endState: "unknown" }),
+    ];
+    const result = await governMemberships("b", input, ctx, res, noResearch);
+    assert.equal(result.changes.some((c) => c.operation.kind === "delete_membership"), false);
+    assert.equal(result.findings.some((f) => f.code === "membership_unresolved"), true);
+  }
+});
