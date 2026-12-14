@@ -647,3 +647,42 @@ test("membership wire supports keep and nullable year precision without changing
     assert.equal((await research({ ...request, kind }, emptyMetrics())).answer?.verdict, "match");
   } finally { globalThis.fetch = original; }
 });
+
+test("multi-message tool-use responses ignore intermediate commentary messages when extracting final JSON", async () => {
+  const original = globalThis.fetch;
+  let variant: "phased" | "unphased" = "phased";
+  globalThis.fetch = async () => {
+    const output = variant === "phased"
+      ? [
+          { type: "message", phase: "commentary", content: [{ type: "output_text", text: "立大と立教大学の公式表記をウェブ検索で確認します。" }] },
+          { type: "web_search_call", action: { sources: [{ url: "https://example.org/official" }] } },
+          { type: "reasoning", summary: [] },
+          { type: "message", phase: "final_answer", content: [{ type: "output_text", text: JSON.stringify(answer) }] },
+        ]
+      : [
+          { type: "message", content: [{ type: "output_text", text: "公式ページを検索します。" }] },
+          { type: "web_search_call", action: { sources: [{ url: "https://example.org/official" }] } },
+          { type: "message", content: [{ type: "output_text", text: "追加確認中..." }] },
+          { type: "web_search_call", action: { sources: [{ url: "https://example.org/official" }] } },
+          { type: "message", content: [{ type: "output_text", text: JSON.stringify(answer) }] },
+        ];
+    return new Response(JSON.stringify({ status: "completed", output }), {
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  try {
+    const research = createResearcher({ apiKey: "test", model: "mock", timeoutMs: 1000 });
+    const m1 = emptyMetrics();
+    const r1 = await research({ ...request, kind: "organization_identity", allowNetwork: true }, m1);
+    assert.equal(r1.answer?.verdict, "match");
+    assert.equal(r1.stopReason, undefined);
+    assert.equal(m1.llmCalls, 1);
+
+    variant = "unphased";
+    const m2 = emptyMetrics();
+    const r2 = await research({ ...request, kind: "organization_identity", allowNetwork: true }, m2);
+    assert.equal(r2.answer?.verdict, "match");
+    assert.equal(r2.stopReason, undefined);
+    assert.equal(m2.llmCalls, 1);
+  } finally { globalThis.fetch = original; }
+});

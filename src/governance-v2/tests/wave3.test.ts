@@ -28,7 +28,9 @@ import { resolutionFileSchema } from "../resolver.js";
 import {
   isForeignNameMatch,
   isLightweightTypoRecallMatch,
+  isOrganizationAbbreviationRecallMatch,
   isStrictPersonNameMatch,
+  organizationAbbreviationLikePattern,
 } from "../rules.js";
 import { DirectoryPayloadStore, InlinePayloadStore } from "../storage.js";
 
@@ -759,4 +761,73 @@ test("#18 resolutionFileSchema validates all 5 decision types and rejects invali
       ],
     }),
   );
+});
+
+test("school abbreviation recall surfaces Japanese university/high-school candidates without auto-matching, and create_person preserves kana/roman", async () => {
+  assert.equal(isOrganizationAbbreviationRecallMatch("明大", "明治大学", "university"), true);
+  assert.equal(isOrganizationAbbreviationRecallMatch("立大", "立教大学", "university"), true);
+  assert.equal(isOrganizationAbbreviationRecallMatch("拓大", "拓殖大学", "university"), true);
+  assert.equal(isOrganizationAbbreviationRecallMatch("東国大", "東京国際大学", "university"), true);
+  assert.equal(isOrganizationAbbreviationRecallMatch("流経大", "流通経済大学", "university"), true);
+  assert.equal(isOrganizationAbbreviationRecallMatch("専大", "専修大学", "university"), true);
+  assert.equal(isOrganizationAbbreviationRecallMatch("市船橋", "市立船橋高校", "high_school"), true);
+  assert.equal(isOrganizationAbbreviationRecallMatch("四学香川西", "四国学院大学香川西高校", "high_school"), true);
+  assert.equal(isOrganizationAbbreviationRecallMatch("東海大", "明治大学", "university"), false);
+  assert.equal(isOrganizationAbbreviationRecallMatch("明大", "明大", "university"), false);
+  assert.equal(isOrganizationAbbreviationRecallMatch("SGH", "SGホールディングス", "corporate_team"), false);
+
+  assert.equal(organizationAbbreviationLikePattern("東国大", "university"), "東%国%大%");
+  assert.equal(organizationAbbreviationLikePattern("明大", "university"), "明%大%");
+  assert.equal(organizationAbbreviationLikePattern("SGH", "corporate_team"), undefined);
+
+  const batch = baseBatch();
+  batch.organizations = [
+    { key: "org:明大", name: "明大", type: "university" },
+    { key: "org:立大", name: "立大", type: "university" },
+    { key: "org:東国大", name: "東国大", type: "university" },
+  ];
+  batch.rows = [
+    {
+      key: "new-runner",
+      name: "新入 太郎",
+      kana: "シンニュウ タロウ",
+      roman: "SHINNYU Taro",
+      birthDate: "2007-04-10",
+      organizationKey: "org:明大",
+      memberships: [],
+      pbs: [],
+    },
+  ];
+  const ctx = baseContext();
+  ctx.organizations = [
+    { id: "org-meiji", slug: "meiji", nameJa: "明治大学", type: "university" },
+    { id: "org-rikkyo", slug: "rikkyo", nameJa: "立教大学", type: "university" },
+    { id: "org-tiu", slug: "tiu", nameJa: "東京国際大学", type: "university" },
+  ];
+  ctx.people = [];
+
+  const captured: Array<{ subjectRef: string; allowedIds: string[] }> = [];
+  const captureResearch: Researcher = async (req) => {
+    captured.push({ subjectRef: req.subjectRef, allowedIds: [...req.allowedIds] });
+    return { evidence: [] };
+  };
+  const orgRes = await normalizeOrganizations("b1", batch, ctx, captureResearch, true);
+  assert.deepEqual(
+    captured,
+    [
+      { subjectRef: "org:明大", allowedIds: ["org-meiji"] },
+      { subjectRef: "org:立大", allowedIds: ["org-rikkyo"] },
+      { subjectRef: "org:東国大", allowedIds: ["org-tiu"] },
+    ],
+  );
+  // Abbreviation recall must NOT deterministically auto-match without LLM confirmation.
+  assert.notEqual(orgRes.organizationMap["org:明大"], "org-meiji");
+
+  const peopleRes = await normalizePeople("b1", batch, ctx, orgRes, captureResearch, true);
+  const created = peopleRes.changes.find((c) => c.operation.kind === "create_person");
+  assert.ok(created && created.operation.kind === "create_person");
+  assert.equal(created.operation.entity.displayNameJa, "新入太郎");
+  assert.equal(created.operation.entity.displayNameKana, "シンニュウ タロウ");
+  assert.equal(created.operation.entity.displayNameRoman, "SHINNYU Taro");
+  assert.equal(created.operation.entity.birthDate, "2007-04-10");
 });

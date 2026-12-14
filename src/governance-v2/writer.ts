@@ -167,12 +167,14 @@ export class BusinessWriter {
           ])
         ).rowCount;
         await c.query(
-          'INSERT INTO public."Person" (id,slug,"displayNameJa","displayNameJaSearch","birthDate","updatedAt") VALUES($1,$2,$3,$4,$5,clock_timestamp())',
+          'INSERT INTO public."Person" (id,slug,"displayNameJa","displayNameJaSearch","displayNameKana","displayNameRoman","birthDate","updatedAt") VALUES($1,$2,$3,$4,$5,$6,$7,clock_timestamp())',
           [
             entityId,
             collision ? `${op.entity.slug}-${entityId}` : op.entity.slug,
             displayNameJa,
             normalizeName(displayNameJa),
+            op.entity.displayNameKana ?? null,
+            op.entity.displayNameRoman ?? null,
             op.entity.birthDate ?? null,
           ],
         );
@@ -698,12 +700,14 @@ async function split(
   if (!from) throw new StalePlanError(`person:${op.fromPersonId}`);
   const displayNameJa = normalizePersonDisplayNameJa(op.target.displayNameJa);
   await c.query(
-    'INSERT INTO public."Person" (id,slug,"displayNameJa","displayNameJaSearch","birthDate","updatedAt") VALUES($1,$2,$3,$4,$5,clock_timestamp())',
+    'INSERT INTO public."Person" (id,slug,"displayNameJa","displayNameJaSearch","displayNameKana","displayNameRoman","birthDate","updatedAt") VALUES($1,$2,$3,$4,$5,$6,$7,clock_timestamp())',
     [
       op.target.id,
       op.target.slug,
       displayNameJa,
       normalizeName(displayNameJa),
+      op.target.displayNameKana ?? null,
+      op.target.displayNameRoman ?? null,
       op.target.birthDate ?? null,
     ],
   );
