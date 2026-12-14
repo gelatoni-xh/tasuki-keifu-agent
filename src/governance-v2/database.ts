@@ -564,14 +564,20 @@ export class GovernanceDB {
 export async function cleanupExpiredCheckpoints(
   pool: Pool,
   saver: { deleteThread(threadId: string): Promise<void> },
-  retentionDays = 7,
-): Promise<{ deletedThreads: number; retentionDays: number }> {
-  const days = Math.max(1, Math.floor(retentionDays));
-  // Only delete completed/superseded threads that still have rows in checkpoints;
-  // always preserve failed or running batch checkpoints for recovery.
-  const old = (
+  retentionDays = 0,
+  failedRetentionDays?: number,
+): Promise<{ deletedThreads: number; retentionDays: number; failedRetentionDays?: number }> {
+  const days = Math.max(0, Math.floor(retentionDays));
+  const failedDays =
+    failedRetentionDays !== undefined && Number.isFinite(failedRetentionDays) && failedRetentionDays > 0
+      ? Math.floor(failedRetentionDays)
+      : undefined;
+  // Clean succeeded/superseded threads (immediately when days=0, or past TTL),
+  // orphan checkpoint threads without any BatchAttempt, and optionally long-abandoned failed tasks.
+  // Active running/queued tasks and recent failed tasks are always preserved for recovery.
+  const succeeded = (
     await pool.query(
-      `SELECT DISTINCT a."graphThreadId"
+      `SELECT DISTINCT a."graphThreadId" AS thread_id
        FROM governance."BatchAttempt" a
        JOIN governance."GovernanceBatch" b ON b.id = a."batchId"
        JOIN governance."EventImportTask" t ON t.id = b."eventTaskId"
@@ -581,13 +587,47 @@ export async function cleanupExpiredCheckpoints(
            WHERE cp.thread_id = a."graphThreadId"
          )
          AND (
-           (t.status IN ('completed', 'completed_with_unresolved') AND t."completedAt" < now() - $1 * interval '1 day')
+           $1 = 0
+           OR (t.status IN ('completed', 'completed_with_unresolved') AND t."completedAt" < now() - $1 * interval '1 day')
            OR (b.status IN ('completed', 'completed_with_unresolved') AND b."completedAt" < now() - $1 * interval '1 day')
            OR (a.status = 'superseded' AND a."endedAt" < now() - $1 * interval '1 day')
          )`,
       [days],
     )
   ).rows;
-  for (const row of old) await saver.deleteThread(row.graphThreadId);
-  return { deletedThreads: old.length, retentionDays: days };
+  const orphans = (
+    await pool.query(
+      `SELECT DISTINCT cp.thread_id
+       FROM governance_checkpoint.checkpoints cp
+       WHERE NOT EXISTS (
+         SELECT 1 FROM governance."BatchAttempt" a
+         WHERE a."graphThreadId" = cp.thread_id
+       )`,
+    )
+  ).rows;
+  const expiredFailed = failedDays
+    ? (
+        await pool.query(
+          `SELECT DISTINCT a."graphThreadId" AS thread_id
+           FROM governance."BatchAttempt" a
+           JOIN governance."GovernanceBatch" b ON b.id = a."batchId"
+           JOIN governance."EventImportTask" t ON t.id = b."eventTaskId"
+           WHERE t.status = 'failed'
+             AND b.status = 'failed'
+             AND COALESCE(t."completedAt", t."updatedAt", a."endedAt", a."startedAt") < now() - $1 * interval '1 day'
+             AND EXISTS (
+               SELECT 1 FROM governance_checkpoint.checkpoints cp
+               WHERE cp.thread_id = a."graphThreadId"
+             )`,
+          [failedDays],
+        )
+      ).rows
+    : [];
+  const threadIds = [...new Set([...succeeded, ...orphans, ...expiredFailed].map((r) => r.thread_id as string))];
+  for (const threadId of threadIds) await saver.deleteThread(threadId);
+  return {
+    deletedThreads: threadIds.length,
+    retentionDays: days,
+    ...(failedDays !== undefined ? { failedRetentionDays: failedDays } : {}),
+  };
 }

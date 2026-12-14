@@ -9,6 +9,55 @@ import { LangChainTracer } from "@langchain/core/tracers/tracer_langchain";
 import type { BatchInput, Metrics, Plan } from "./contracts.js";
 import type { Researcher } from "./research.js";
 
+// Work around @langchain/langgraph mergeCallbacks concatenating duplicate
+// LangChainTracer handlers across compiled subgraphs (sharing one runTreeMap),
+// which otherwise sends duplicate postRun calls and throws "No chain run to end.".
+class DeduplicatingLangChainTracer extends LangChainTracer {
+  private startedChainRunIds = new Set<string>();
+
+  override copyWithTracingConfig(
+    config: Parameters<LangChainTracer["copyWithTracingConfig"]>[0],
+  ): LangChainTracer {
+    const copied = super.copyWithTracingConfig(config);
+    Object.setPrototypeOf(copied, DeduplicatingLangChainTracer.prototype);
+    (copied as DeduplicatingLangChainTracer).startedChainRunIds = this.startedChainRunIds;
+    return copied;
+  }
+
+  override async handleChainStart(
+    ...args: Parameters<LangChainTracer["handleChainStart"]>
+  ): ReturnType<LangChainTracer["handleChainStart"]> {
+    const runId = args[2];
+    if (this.startedChainRunIds.has(runId)) {
+      return this.getRunById(runId) as Awaited<ReturnType<LangChainTracer["handleChainStart"]>>;
+    }
+    this.startedChainRunIds.add(runId);
+    return super.handleChainStart(...args);
+  }
+
+  override async handleChainEnd(
+    ...args: Parameters<LangChainTracer["handleChainEnd"]>
+  ): ReturnType<LangChainTracer["handleChainEnd"]> {
+    const runId = args[1];
+    if (!this.getRunById(runId)) {
+      return undefined as unknown as Awaited<ReturnType<LangChainTracer["handleChainEnd"]>>;
+    }
+    this.startedChainRunIds.delete(runId);
+    return super.handleChainEnd(...args);
+  }
+
+  override async handleChainError(
+    ...args: Parameters<LangChainTracer["handleChainError"]>
+  ): ReturnType<LangChainTracer["handleChainError"]> {
+    const runId = args[1];
+    if (!this.getRunById(runId)) {
+      return undefined as unknown as Awaited<ReturnType<LangChainTracer["handleChainError"]>>;
+    }
+    this.startedChainRunIds.delete(runId);
+    return super.handleChainError(...args);
+  }
+}
+
 type TraceClient = Pick<Client, "createRun" | "updateRun" | "flush">;
 type Scope = { taskId: string; batchId: string; attemptId: string; graphThreadId: string; mode: string; agentMode: string };
 
@@ -107,7 +156,7 @@ export function createGovernanceTracer(env: NodeJS.ProcessEnv = process.env, cli
   return {
     graphCallbacks() {
       try {
-        return [new LangChainTracer({ client: sink as Client, projectName: project })];
+        return [new DeduplicatingLangChainTracer({ client: sink as Client, projectName: project })];
       } catch {
         warn();
         return [];
