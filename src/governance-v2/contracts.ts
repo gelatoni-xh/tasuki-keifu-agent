@@ -54,6 +54,8 @@ export const rowSchema = z
     // hometown 与 registeredPrefecture 是两个独立事实，禁止互相推断。
     hometown: text.optional(),
     registeredPrefecture: text.optional(),
+    // 仅当赛事及对应组别已核实具备官方公认记录资格（如 JAAF / WA / WRk 公认，或大会要项明文认定）时
+    // 才写入当日有效完赛成绩；非公认赛、商业赛、报名资格参考记录（資格記録）或未查实公认资格的比赛必须留空 []。
     pbs: z
       .array(
         z
