@@ -1568,3 +1568,57 @@ test("executeResolutionFile supports create_person and maps resolve_finding igno
     /SourceReference already mapped/,
   );
 });
+
+test("#105 BusinessWriter updates existing legacy Membership in-place and persists PersonalBest.competitionName in Postgres", async () => {
+  // Seed a legacy cmr-style origin membership (2024-2028, endState='unknown') on u for p
+  await pool.query(
+    `INSERT INTO public."Membership"
+     (id,"personId","organizationId",type,"startYear","endYear","startDate","endDate","startDateBasis","endDateBasis","endState","updatedAt")
+     VALUES('cmr-legacy-mem','p','u','origin',2024,2028,'2024-04-01','2028-03-31','inferred','inferred','unknown',now())`,
+  );
+  const input = manifest("hygiene-apply-105", "apply");
+  input.batches = input.batches.slice(0, 1);
+  input.batches[0].rows[0].pbs = [{ discipline: "m10000", mark: "28:05.00" }];
+  input.batches[0].rows[0].memberships = [
+    {
+      organizationKey: "u",
+      type: "enrolled",
+      startYear: 2024,
+      endYear: 2028,
+      startDate: "2024-04-01",
+      endDate: "2028-03-31",
+      endState: "ongoing",
+    },
+  ] as unknown as typeof input.batches[0]["rows"][0]["memberships"];
+  const taskId = await db.submit(input, store);
+  const report = await new EventRunner(db, store, saver, {
+    writeEnabled: true,
+    researcher: async () => {
+      throw new Error("clean deterministic batch should not call LLM");
+    },
+  }).run(taskId);
+  assert.equal(report?.status, "completed");
+
+  const mems = (
+    await pool.query(
+      `SELECT id, type, "startYear", "endYear", "endState" FROM public."Membership" WHERE "personId"='p' AND "organizationId"='u'`,
+    )
+  ).rows;
+  assert.equal(mems.length, 1, "must update legacy membership in-place instead of inserting duplicate gov_* row");
+  assert.equal(mems[0].id, "cmr-legacy-mem");
+  assert.equal(mems[0].type, "enrolled");
+  assert.equal(mems[0].endState, "ongoing");
+
+  const pb = (
+    await pool.query(
+      `SELECT mark, "competitionName", "achievedOn" FROM public."PersonalBest" WHERE "personId"='p' AND discipline='m10000'`,
+    )
+  ).rows[0];
+  assert.ok(pb);
+  assert.equal(pb.mark, "28:05.00");
+  assert.equal(
+    pb.competitionName,
+    "試験駅伝",
+    "PersonalBest.competitionName must be populated from Competition.nameJa",
+  );
+});

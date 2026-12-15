@@ -59,7 +59,12 @@ export const rowSchema = z
     pbs: z
       .array(
         z
-          .object({ discipline: text, mark: text, sourceId: text.optional() })
+          .object({
+            discipline: text,
+            mark: text,
+            sourceId: text.optional(),
+            competitionName: text.optional(),
+          })
           .strict(),
       )
       .default([]),
@@ -238,6 +243,9 @@ export type Context = {
   raceDate?: string;
   associationSourceDate?: string;
   editionId: string;
+  competitionSlug?: string;
+  competitionName?: string;
+  expectedOrganizationTypes?: Org["type"][];
   source: Source;
   sources: Source[];
   organizations: Org[];
@@ -288,6 +296,7 @@ export type Operation =
       markMillis: number;
       sourceId: string;
       achievedOn?: string;
+      competitionName?: string;
     }
   | {
       kind: "race_result";

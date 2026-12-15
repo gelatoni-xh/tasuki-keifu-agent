@@ -538,7 +538,7 @@ export async function lightBatch(domain: "organization" | "person", state: Norma
     const outcomes = await mapWithConcurrency(chunks, concurrency, async (chunk, chunkIdx) =>
       research({ kind: "normalization_light",
         subjectRef: chunks.length > 1 ? `${domain}#${chunkIdx + 1}/${chunks.length}` : domain,
-        question: "整组全量 unresolved，一次逐项判断。仅基于证据匹配普通变体/身份；同名或同所属本身不足以确认同人；person match必须引用属于targetId的result/reference/membership独立证据（显式生日一致除外），不能只引用本次source；DNS报名可作为身份依据但不代表出场；不同出生日期不可match；不合并拆分。" + (domain === "person" ? PERSON_TRIAGE_QUESTION : ""),
+        question: "整组全量 unresolved，一次逐项判断。仅基于证据匹配普通变体/身份；日本高校与大学的常见简称（如〇〇大一/二/三、〇〇商/工/農、創大/駒大高、県名・前缀、私立前缀、高校/高后缀及鷗/鴎、澤/沢异体字）可判定为同一学校变体，但市立与県立、不同地区同名校仍须严格区分；同名或同所属本身不足以确认同人；person match必须引用属于targetId的result/reference/membership独立证据（显式生日一致除外），不能只引用本次source；DNS报名可作为身份依据但不代表出场；不同出生日期不可match；不合并拆分。" + (domain === "person" ? PERSON_TRIAGE_QUESTION : ""),
         context: { items: itemsFor(chunk, ctx) }, allowedIds: [], allowNetwork: false,
       }, metrics),
     );

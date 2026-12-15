@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { normalizeOrganizations, normalizePeople, governMemberships } from "../agents.js";
+import { normalizeOrganizations, normalizePeople, governMemberships, verifyFacts } from "../agents.js";
 import { mapWithConcurrency } from "../config.js";
 import {
   CONTRACT_VERSION,
@@ -30,11 +30,16 @@ import {
 import type { Researcher, ResearchRequest } from "../research.js";
 import { resolutionFileSchema } from "../resolver.js";
 import {
+  expectedOrganizationTypesForCompetition,
+  inferOrganizationTypeFromName,
   isForeignNameMatch,
   isLightweightTypoRecallMatch,
   isOrganizationAbbreviationRecallMatch,
+  isOrganizationNameCompatibleWithType,
   isStrictPersonNameMatch,
+  normalizeOrganizationName,
   organizationAbbreviationLikePattern,
+  planMembershipDeduplication,
 } from "../rules.js";
 import { DirectoryPayloadStore, InlinePayloadStore } from "../storage.js";
 
@@ -1544,4 +1549,143 @@ test("#103 buildCrossCheckInput omits unrelated weaker typo/homophone candidate 
   assert.ok(evKeys.has("membership:m-fujii-2"), "exact-name rival keeps membership");
   assert.ok(evKeys.has("result:res-fujii-2"), "exact-name rival keeps historical result");
   assert.ok(payload.catalog.sourceMappings.some((m) => m.personId === "p-fujii-2"), "exact-name rival keeps sourceMapping");
+});
+
+test("#105 membership deduplication folds school origin+enrolled and overlapping windows while protecting transfers and distinct roles", async () => {
+  const plans = planMembershipDeduplication([
+    // Same school, enrolled + origin -> fold into enrolled
+    { id: "m-enrolled", personId: "p1", organizationId: "hs1", organizationType: "high_school", type: "enrolled", role: "athlete", startYear: 2020, endYear: 2023, endState: "ended" },
+    { id: "m-origin", personId: "p1", organizationId: "hs1", organizationType: "high_school", type: "origin", role: "athlete", startYear: 2020, endYear: 2023, endState: "unknown" },
+    // Real transfer to a different high school -> must stay untouched
+    { id: "m-transfer", personId: "p1", organizationId: "hs2", organizationType: "high_school", type: "enrolled", role: "athlete", startYear: 2022, endYear: 2023, endState: "ended" },
+    // Same university, athlete vs coach -> distinct roles must stay untouched
+    { id: "m-athlete", personId: "p2", organizationId: "u1", organizationType: "university", type: "enrolled", role: "athlete", startYear: 2020, endYear: 2024, endState: "ended" },
+    { id: "m-coach", personId: "p2", organizationId: "u1", organizationType: "university", type: "staff", role: "coach", startYear: 2026, endState: "ongoing" },
+  ]);
+  assert.equal(plans.length, 1);
+  assert.equal(plans[0].keep.id, "m-enrolled");
+  assert.deepEqual(plans[0].duplicates.map((d) => d.id), ["m-origin"]);
+
+  // resolveMembershipRules upgrades existing origin to enrolled in-place without inserting a new gov_* row
+  const data = baseBatch();
+  data.organizations = [{ key: "hs", name: "学法石川高校", type: "high_school" }];
+  data.rows = [{ key: "r1", name: "試験太郎", organizationKey: "hs", memberships: [], pbs: [] }];
+  const ctx = baseContext();
+  ctx.organizations = [{ id: "org-hs", slug: "gakuho", nameJa: "学法石川高校", type: "high_school" }];
+  ctx.memberships = [
+    {
+      id: "cmr-existing-origin",
+      personId: "p-1",
+      organizationId: "org-hs",
+      organizationType: "high_school",
+      type: "origin",
+      role: "athlete",
+      startYear: 2020,
+      endYear: 2023,
+      startDate: "2020-04-01",
+      endDate: "2023-03-31",
+      startBasis: "inferred",
+      endBasis: "inferred",
+      endState: "unknown",
+    },
+  ];
+  const res = await governMemberships(
+    "b-origin-upgrade",
+    data,
+    ctx,
+    { organizationMap: { hs: "org-hs" }, personMap: { r1: "p-1" }, findings: [], changes: [], metrics: emptyMetrics() },
+    async () => { throw new Error("no research expected"); },
+  );
+  const memChanges = res.changes.filter((c) => c.operation.kind === "membership");
+  assert.equal(memChanges.length, 1);
+  assert.ok(memChanges[0].operation.kind === "membership");
+  assert.equal(memChanges[0].operation.membership.id, "cmr-existing-origin", "must reuse existing origin ID instead of creating gov_*");
+  assert.equal(memChanges[0].operation.membership.type, "enrolled");
+});
+
+test("#105 org type guards block cross-type university-to-high-school mismatches, mis-typed creations, and dirty aliases", async () => {
+  assert.deepEqual(expectedOrganizationTypesForCompetition("hakone-ekiden", "東京箱根間往復大学駅伝競走"), ["university", "student_union_select"]);
+  assert.equal(inferOrganizationTypeFromName("学法石川高"), "high_school");
+  assert.equal(inferOrganizationTypeFromName("長岡高専"), "high_school");
+  assert.equal(inferOrganizationTypeFromName("岡山商科大学付属高校"), "high_school");
+  assert.equal(inferOrganizationTypeFromName("帝京大学"), "university");
+  assert.equal(isOrganizationNameCompatibleWithType("駒大", "high_school"), false);
+  assert.equal(isOrganizationNameCompatibleWithType("駒澤大学", "high_school"), false);
+  assert.equal(isOrganizationNameCompatibleWithType("宮崎日大", "high_school"), true);
+
+  // University competition must NEVER match a high_school even if it has a polluted university alias,
+  // while still allowing origin high_school memberships in the same batch.
+  const data = baseBatch();
+  data.raceSlug = "hakone-ekiden-103-team-entry";
+  data.organizations = [
+    { key: "team-koma", name: "駒澤大学", type: "unknown" },
+    { key: "origin-hs", name: "学法石川高", type: "corporate_team" },
+  ];
+  data.rows = [
+    {
+      key: "r1",
+      name: "試験太郎",
+      organizationKey: "team-koma",
+      memberships: [{ organizationKey: "origin-hs", type: "origin", endState: "unknown" }],
+      pbs: [],
+    },
+  ];
+  const ctx = baseContext();
+  ctx.competitionSlug = "hakone-ekiden";
+  ctx.competitionName = "東京箱根間往復大学駅伝競走";
+  ctx.expectedOrganizationTypes = ["university", "student_union_select"];
+  ctx.organizations = [
+    { id: "org-koma-hs", slug: "koma-hs", nameJa: "駒澤大学高校", type: "high_school", aliases: ["駒澤大学", "駒大"] },
+    { id: "org-koma-univ", slug: "koma-univ", nameJa: "駒澤大学", type: "university" },
+  ];
+  const orgRes = await normalizeOrganizations("b-hakone", data, ctx, async () => ({ evidence: [] }), true);
+  assert.equal(orgRes.organizationMap["team-koma"], "org-koma-univ", "university race must resolve to university, never high_school");
+  const createdHs = orgRes.changes.find((c) => c.operation.kind === "create_organization");
+  assert.ok(createdHs && createdHs.operation.kind === "create_organization");
+  assert.equal(createdHs.operation.entity.type, "high_school", "学法石川高 must be corrected from corporate_team to high_school");
+});
+
+test("#105 org normalization and abbreviation recall match Japanese school variants while keeping 市立 vs 県立 distinct", () => {
+  assert.equal(normalizeOrganizationName("鹿児島実業高校"), normalizeOrganizationName("鹿児島実業高"));
+  assert.equal(normalizeOrganizationName("白鴎大学足利高校"), normalizeOrganizationName("白鷗大学足利高"));
+  assert.equal(isOrganizationAbbreviationRecallMatch("創大", "創価大学", "university"), true);
+  assert.equal(isOrganizationAbbreviationRecallMatch("駒大高", "駒澤大学高校", "high_school"), true);
+  assert.equal(isOrganizationAbbreviationRecallMatch("白鷗大足利", "白鴎大学足利高校", "high_school"), true);
+  assert.equal(isOrganizationAbbreviationRecallMatch("埼玉・東農大三高", "東京農業大学第三高", "high_school"), true);
+  assert.equal(isOrganizationAbbreviationRecallMatch("市立橘高", "川崎橘高校", "high_school"), true);
+  assert.equal(isOrganizationAbbreviationRecallMatch("私立愛知", "愛知高校", "high_school"), true);
+  assert.equal(isOrganizationAbbreviationRecallMatch("市立浦和高", "県立浦和", "high_school"), false);
+  assert.equal(isOrganizationAbbreviationRecallMatch("市立岐阜商業高", "県立岐阜商業高", "high_school"), false);
+  assert.equal(organizationAbbreviationLikePattern("市立橘高", "high_school"), "%橘%高%");
+});
+
+test("#105 verifyFacts populates competitionName on personal_best operations from context or explicit override", () => {
+  const data = baseBatch();
+  data.rows = [
+    {
+      key: "r1",
+      name: "試験太郎",
+      organizationKey: "o1",
+      memberships: [],
+      pbs: [
+        { discipline: "m10000", mark: "28:10.00" },
+        { discipline: "m5000", mark: "13:30.00", competitionName: "明示大会名" },
+      ],
+    },
+  ];
+  const ctx = baseContext();
+  ctx.competitionName = "日本学生ハーフマラソン選手権大会";
+  const facts = verifyFacts("b-pb", data, ctx, {
+    organizationMap: { o1: "org-agu" },
+    personMap: { r1: "p-1" },
+    findings: [],
+    changes: [],
+    metrics: emptyMetrics(),
+  });
+  const pb10k = facts.changes.find((c) => c.operation.kind === "personal_best" && c.operation.discipline === "m10000");
+  const pb5k = facts.changes.find((c) => c.operation.kind === "personal_best" && c.operation.discipline === "m5000");
+  assert.ok(pb10k && pb10k.operation.kind === "personal_best");
+  assert.equal(pb10k.operation.competitionName, "日本学生ハーフマラソン選手権大会");
+  assert.ok(pb5k && pb5k.operation.kind === "personal_best");
+  assert.equal(pb5k.operation.competitionName, "明示大会名");
 });

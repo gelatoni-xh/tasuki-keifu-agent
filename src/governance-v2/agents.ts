@@ -17,10 +17,14 @@ import {
   type Window,
 } from "./contracts.js";
 import {
+  expectedOrganizationTypesForCompetition,
+  inferOrganizationTypeFromName,
   isDnsRow,
   isFormalOrganizationType,
   isOrganizationAbbreviationRecallMatch,
+  isOrganizationNameCompatibleWithType,
   isPersonRecallMatch,
+  isSchoolAttendanceDuplicateType,
   isStrictPersonNameMatch,
   academicWindow,
   adjacentSchoolWindow,
@@ -39,6 +43,7 @@ import {
   planMembershipDeduplication,
   shouldUpdatePB,
   stableId,
+  stripOrganizationPrefixForRecall,
 } from "./rules.js";
 import type { Researcher } from "./research.js";
 
@@ -129,27 +134,51 @@ export async function normalizeOrganizations(
       metrics: emptyMetrics(),
     };
   const resolved = new Map<string, string>();
+  const raceRepresentingOrgKeys = new Set([
+    ...input.rows.map((r) => r.organizationKey).filter((k): k is string => !!k),
+    ...input.teams.map((t) => t.organizationKey),
+  ]);
+  const expectedTypes =
+    ctx.expectedOrganizationTypes ??
+    expectedOrganizationTypesForCompetition(ctx.competitionSlug, ctx.competitionName, input.raceSlug);
+  const allowedByCompetition = (orgKey: string, candidateType: string): boolean => {
+    if (!expectedTypes?.length || !raceRepresentingOrgKeys.has(orgKey)) return true;
+    return expectedTypes.includes(candidateType as (typeof expectedTypes)[number]);
+  };
   for (const org of input.organizations) {
     out.metrics.ruleDecisions++;
     if (["club", "company"].includes(org.type)) continue;
     const name = normalizeName(org.name),
       identity = `${name}:${org.type}`;
-    const mapped = ctx.sourceMappings.find(
+    const rawMapped = ctx.sourceMappings.find(
       (m) =>
         m.sourceId === input.sourceId &&
         m.entityType === "organization" &&
         m.sourceKey === (org.sourceKey ?? `org:${name}`),
     )?.organizationId;
+    const mappedOrg = rawMapped ? ctx.organizations.find((o) => o.id === rawMapped) : undefined;
+    const mapped =
+      rawMapped && (!mappedOrg || (allowedByCompetition(org.key, mappedOrg.type) && isOrganizationNameCompatibleWithType(org.name, mappedOrg.type)))
+        ? rawMapped
+        : undefined;
     if (org.type === "unknown") {
       // Option A: unknown organizations first look up existing formal organizations by
       // exact normalized name or alias; only a unique match is reused, otherwise keep snapshot-only.
       const formalMapped = mapped &&
-        ctx.organizations.some((o) => o.id === mapped && isFormalOrganizationType(o.type))
+        ctx.organizations.some(
+          (o) =>
+            o.id === mapped &&
+            isFormalOrganizationType(o.type) &&
+            allowedByCompetition(org.key, o.type) &&
+            isOrganizationNameCompatibleWithType(org.name, o.type),
+        )
         ? mapped
         : undefined;
       const formalMatches = ctx.organizations.filter(
         (o) =>
           isFormalOrganizationType(o.type) &&
+          allowedByCompetition(org.key, o.type) &&
+          isOrganizationNameCompatibleWithType(org.name, o.type) &&
           [o.nameJa, ...(o.aliases ?? [])].some(
             (n) =>
               normalizeOrganizationName(n) ===
@@ -164,6 +193,7 @@ export async function normalizeOrganizations(
       const canonical = ctx.organizations.find((o) => o.id === formalId);
       if (
         canonical &&
+        isOrganizationNameCompatibleWithType(org.name, canonical.type) &&
         normalizeName(canonical.nameJa) !== name &&
         !canonical.aliases?.some((v) => normalizeName(v) === name)
       ) {
@@ -202,14 +232,21 @@ export async function normalizeOrganizations(
       }
       continue;
     }
+    const inferredType = inferOrganizationTypeFromName(org.name);
+    const effectiveOrgType =
+      inferredType && !isOrganizationNameCompatibleWithType(org.name, org.type) && allowedByCompetition(org.key, inferredType)
+        ? inferredType
+        : org.type;
     const candidates = ctx.organizations.filter(
       (o) =>
+        allowedByCompetition(org.key, o.type) &&
+        isOrganizationNameCompatibleWithType(org.name, o.type) &&
         [o.nameJa, ...(o.aliases ?? [])].some(
           (n) =>
             normalizeOrganizationName(n) ===
             normalizeOrganizationName(org.name),
         ) &&
-        (org.type === "unknown" || o.type === "unknown" || o.type === org.type),
+        (o.type === "unknown" || o.type === effectiveOrgType),
     );
     let id: string | undefined =
       overrides[org.key] ?? mapped ??
@@ -217,13 +254,17 @@ export async function normalizeOrganizations(
       (candidates.length === 1 ? candidates[0].id : undefined);
     if (forceReview.has(org.key)) id = undefined;
     if (!id && (candidates.length === 0 || forceReview.has(org.key))) {
+      const strippedName = normalizeName(stripOrganizationPrefixForRecall(org.name));
       const recalled = ctx.organizations.filter(
         (o) =>
+          allowedByCompetition(org.key, o.type) &&
+          isOrganizationNameCompatibleWithType(org.name, o.type) &&
           (o.slug === org.slug ||
             [o.nameJa, ...(o.aliases ?? [])].some(n => (normalizeName(n).startsWith(name.slice(0, 2)) ||
+              (strippedName.length >= 2 && normalizeName(stripOrganizationPrefixForRecall(n)).startsWith(strippedName.slice(0, 2))) ||
               isOrganizationAbbreviationRecallMatch(org.name, n, o.type) ||
               (recallContains && name.length >= 2 && normalizeName(n).includes(name))))) &&
-          (org.type === "unknown" || o.type === org.type),
+          o.type === effectiveOrgType,
       );
       if (recalled.length && (light || recalled.length <= 8)) {
         const r = await research(
@@ -293,7 +334,7 @@ export async function normalizeOrganizations(
         id,
         slug: org.slug ?? `organization-${id}`,
         nameJa: org.name,
-        type: org.type,
+        type: effectiveOrgType,
       };
       out.changes.push(
         change(
@@ -308,6 +349,7 @@ export async function normalizeOrganizations(
     const canonical = ctx.organizations.find((o) => o.id === id);
     if (
       canonical &&
+      isOrganizationNameCompatibleWithType(org.name, canonical.type) &&
       normalizeName(canonical.nameJa) !== name &&
       !canonical.aliases?.some((v) => normalizeName(v) === name)
     )
@@ -927,11 +969,14 @@ export function resolveMembershipRules(batchId: string, input: BatchInput, ctx: 
       }
       const organizationType = orgTypes.get(organizationId);
       if (!isMembershipOrganizationType(organizationType)) continue;
+      const hintIsSchoolAttendance = isSchoolAttendanceDuplicateType(organizationType, hint.type);
       let existing = [...all.values()].filter(
         (m) =>
           m.personId === personId &&
           m.organizationId === organizationId &&
-          m.type === hint.type,
+          (m.role ?? "athlete") === "athlete" &&
+          (m.type === hint.type ||
+            (hintIsSchoolAttendance && isSchoolAttendanceDuplicateType(organizationType, m.type))),
       );
       if (existing.length > 1) {
         out.findings.push(unresolved(`membership_duplicate:${personId}:${organizationId}`, personId,
@@ -957,11 +1002,18 @@ export function resolveMembershipRules(batchId: string, input: BatchInput, ctx: 
         ctx.raceDate,
       );
       if (inferred) window = fillUnknownDates(window, inferred);
+      const resolvedType =
+        existing[0] &&
+        hintIsSchoolAttendance &&
+        isSchoolAttendanceDuplicateType(organizationType, existing[0].type) &&
+        (existing[0].type === "enrolled" || hint.type === "enrolled")
+          ? "enrolled"
+          : hint.type;
       const m: Membership = {
-        id: existing[0]?.id ?? stableId(personId, organizationId, hint.type),
+        id: existing[0]?.id ?? stableId(personId, organizationId, resolvedType),
         personId,
         organizationId,
-        type: hint.type,
+        type: resolvedType,
         organizationType: orgTypes.get(organizationId) ?? "unknown",
         role: existing[0]?.role,
         faculty: existing[0]?.faculty, department: existing[0]?.department, cohort: existing[0]?.cohort,
@@ -1395,7 +1447,8 @@ export function verifyFacts(
         ));
         continue;
       }
-      if (shouldUpdatePB(mark, source.reliability, existing))
+      if (shouldUpdatePB(mark, source.reliability, existing)) {
+        const competitionName = pb.competitionName ?? ctx.competitionName;
         chosen.set(key, {
           mark: pb.mark,
           markMillis: mark!,
@@ -1411,12 +1464,14 @@ export function verifyFacts(
               markMillis: mark!,
               sourceId: source.id,
               ...(ctx.raceDate ? { achievedOn: ctx.raceDate } : {}),
+              ...(competitionName ? { competitionName } : {}),
             },
             "person_facts",
             "同项目可比且来源可信的更好 PB",
             versions(ctx, [personId]),
           ),
         });
+      }
     }
   }
   out.changes.push(...[...chosen.values()].map((v) => v.change));

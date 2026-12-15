@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { Pool, types, type PoolClient } from "pg";
 import {
   basis,
+  expectedOrganizationTypesForCompetition,
   fingerprint,
   hasForeignNameScript,
   isPersonRecallMatch,
@@ -12,6 +13,7 @@ import {
   normalizeOrganizationName,
   normalizeSearchName,
   organizationAbbreviationLikePattern,
+  stripOrganizationPrefixForRecall,
 } from "./rules.js";
 import {
   manifestSchema,
@@ -327,9 +329,14 @@ export class GovernanceDB {
     const c = await this.readPool.connect();
     try {
       const race = (
-        await c.query('SELECT * FROM public."Race" WHERE slug=$1', [
-          input.raceSlug,
-        ])
+        await c.query(
+          `SELECT r.*, c.slug AS "competitionSlug", c."nameJa" AS "competitionName"
+           FROM public."Race" r
+           LEFT JOIN public."CompetitionEdition" ce ON ce.id = r."competitionEditionId"
+           LEFT JOIN public."Competition" c ON c.id = ce."competitionId"
+           WHERE r.slug=$1`,
+          [input.raceSlug],
+        )
       ).rows[0];
       if (
         !race ||
@@ -492,16 +499,31 @@ export class GovernanceDB {
           FROM public."SourceReference" sr WHERE sr."personId"=p.id
           ORDER BY sr.id LIMIT 11) h WHERE p.id=ANY($1::text[])`, [people.map(p => p.id)])).rows;
       const sqlOrgNorm = (expr: string) =>
-        `replace(regexp_replace(regexp_replace(lower(regexp_replace(normalize(${expr},NFKC),'[[:space:]・･]','','g')),'高等学校$','高校'),'大学$','大'),'付属','附属')`;
-      const orgNames = input.organizations.map((o) =>
-        normalizeOrganizationName(o.name),
-      );
+        `replace(regexp_replace(regexp_replace(regexp_replace(translate(lower(regexp_replace(normalize(${expr},NFKC),'[[:space:]・･]','','g')),$8,$9),'高等学校$','高'),'高校$','高'),'大学$','大'),'付属','附属')`;
+      const orgNames = [
+        ...new Set(
+          input.organizations.flatMap((o) => {
+            const raw = normalizeOrganizationName(o.name);
+            const stripped = normalizeOrganizationName(stripOrganizationPrefixForRecall(o.name));
+            return stripped && stripped !== raw ? [raw, stripped] : [raw];
+          }),
+        ),
+      ];
       const orgRawNames = input.organizations.map((o) => normalizeName(o.name));
       const orgAbbrPatterns = [
         ...new Set(
           input.organizations
             .map((o) => organizationAbbreviationLikePattern(o.name, o.type))
             .filter((p): p is string => !!p),
+        ),
+      ];
+      const orgPrefixes = [
+        ...new Set(
+          input.organizations.flatMap((o) => {
+            const p1 = o.name.normalize("NFKC").slice(0, 2);
+            const p2 = stripOrganizationPrefixForRecall(o.name).slice(0, 2);
+            return p2 && p2 !== p1 ? [p1, p2] : [p1];
+          }),
         ),
       ];
       const orgRows = (
@@ -519,13 +541,13 @@ export class GovernanceDB {
               ...historicalResults.map(r => r.organizationId).filter(Boolean),
               ...sourceMappings.map((m) => m.organizationId).filter(Boolean),
             ],
-            input.organizations.map((o) =>
-              o.name.normalize("NFKC").slice(0, 2),
-            ),
+            orgPrefixes,
             input.organizations.map((o) => o.slug).filter(Boolean),
             membershipOrganizations,
             orgRawNames,
             orgAbbrPatterns,
+            KANJI_VARIANT_FROM,
+            KANJI_VARIANT_TO,
           ],
         )
       ).rows;
@@ -540,11 +562,19 @@ export class GovernanceDB {
           [people.map((p) => p.id)],
         )
       ).rows.map((p) => ({ ...p, updatedAt: iso(p.updatedAt) }));
+      const expectedOrganizationTypes = expectedOrganizationTypesForCompetition(
+        race.competitionSlug ?? undefined,
+        race.competitionName ?? undefined,
+        input.raceSlug,
+      );
       return {
         raceId: race.id,
         raceDate: date(race.startsAt),
         associationSourceDate: japanRaceDate(race.startsAt),
         editionId: race.competitionEditionId,
+        ...(race.competitionSlug ? { competitionSlug: race.competitionSlug } : {}),
+        ...(race.competitionName ? { competitionName: race.competitionName } : {}),
+        ...(expectedOrganizationTypes ? { expectedOrganizationTypes } : {}),
         source,
         sources,
         people,

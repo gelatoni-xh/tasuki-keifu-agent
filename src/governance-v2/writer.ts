@@ -5,6 +5,7 @@ import { RULE_VERSION, type Change, type Operation, type Plan } from "./contract
 import { GovernanceDB, iso, StalePlanError, type Task } from "./database.js";
 import {
   canFoldMembershipDuplicate,
+  isSchoolAttendanceDuplicateType,
   markMillis,
   normalizeName,
   normalizePersonDisplayNameJa,
@@ -264,32 +265,142 @@ export class BusinessWriter {
         const m = op.membership;
         entityType = "Membership";
         entityId = m.id;
-        before =
+        let existingRow =
           (
             await c.query(
-              'SELECT * FROM public."Membership" WHERE id=$1 FOR UPDATE',
+              'SELECT m.*, o.type AS "organizationType" FROM public."Membership" m LEFT JOIN public."Organization" o ON o.id=m."organizationId" WHERE m.id=$1 FOR UPDATE OF m',
               [m.id],
             )
           ).rows[0] ?? null;
-        await c.query(
-          `INSERT INTO public."Membership" (id,"personId","organizationId",type,"startDate","endDate","startYear","endYear","startDateBasis","endDateBasis","endState","dateEvidence","sourceId","exclusivityGroup","updatedAt") VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,clock_timestamp()) ON CONFLICT(id) DO UPDATE SET "startDate"=EXCLUDED."startDate","endDate"=EXCLUDED."endDate","startYear"=EXCLUDED."startYear","endYear"=EXCLUDED."endYear","startDateBasis"=EXCLUDED."startDateBasis","endDateBasis"=EXCLUDED."endDateBasis","endState"=EXCLUDED."endState","dateEvidence"=COALESCE("Membership"."dateEvidence",'{}'::jsonb)||EXCLUDED."dateEvidence","exclusivityGroup"=EXCLUDED."exclusivityGroup","updatedAt"=clock_timestamp()`,
-          [
-            m.id,
-            m.personId,
-            m.organizationId,
-            m.type,
-            m.startDate ?? null,
-            m.endDate ?? null,
-            m.startYear ?? (m.startDate ? Number(m.startDate.slice(0, 4)) : null),
-            m.endYear ?? (m.endDate ? Number(m.endDate.slice(0, 4)) : null),
-            m.startBasis,
-            m.endBasis,
-            m.endState,
-            m.evidence ?? {},
-            plan.sourceId,
-            m.exclusivityGroup ?? null,
-          ],
-        );
+        // Defensive transactional upsert: if m.id is new, check whether a foldable row
+        // already exists for the same (personId, organizationId, role) so a new gov_* ID
+        // never creates a duplicate alongside a legacy cmr* or origin row.
+        if (!existingRow) {
+          const sameRoleRows = (
+            await c.query(
+              `SELECT m.*, o.type AS "organizationType"
+               FROM public."Membership" m
+               LEFT JOIN public."Organization" o ON o.id = m."organizationId"
+               WHERE m."personId"=$1 AND m."organizationId"=$2 AND COALESCE(m.role::text,'athlete')=$3
+               ORDER BY m.id
+               FOR UPDATE OF m`,
+              [m.personId, m.organizationId, m.role ?? "athlete"],
+            )
+          ).rows;
+          const incomingLike: MembershipDedupLike = {
+            id: m.id,
+            personId: m.personId,
+            organizationId: m.organizationId,
+            organizationType: m.organizationType,
+            type: m.type,
+            role: m.role ?? "athlete",
+            faculty: m.faculty ?? null,
+            department: m.department ?? null,
+            cohort: m.cohort ?? null,
+            exclusivityGroup: m.exclusivityGroup ?? null,
+            startYear: m.startYear ?? (m.startDate ? Number(m.startDate.slice(0, 4)) : null),
+            endYear: m.endYear ?? (m.endDate ? Number(m.endDate.slice(0, 4)) : null),
+            startDate: m.startDate ?? null,
+            endDate: m.endDate ?? null,
+            startBasis: m.startBasis,
+            endBasis: m.endBasis,
+            endState: m.endState,
+            evidence: m.evidence ?? null,
+          };
+          const foldable = sameRoleRows.filter((row) => {
+            const candidate: MembershipDedupLike = {
+              id: row.id,
+              personId: row.personId,
+              organizationId: row.organizationId,
+              organizationType: row.organizationType ?? m.organizationType,
+              type: row.type,
+              role: row.role ?? "athlete",
+              faculty: row.faculty ?? null,
+              department: row.department ?? null,
+              cohort: row.cohort ?? null,
+              exclusivityGroup: row.exclusivityGroup ?? null,
+              startYear: row.startYear ?? null,
+              endYear: row.endYear ?? null,
+              startDate: row.startDate ?? null,
+              endDate: row.endDate ?? null,
+              startDateBasis: row.startDateBasis,
+              endDateBasis: row.endDateBasis,
+              endState: row.endState,
+              notes: row.notes ?? null,
+              dateEvidence: row.dateEvidence ?? null,
+            };
+            return (
+              canFoldMembershipDuplicate(incomingLike, candidate) ||
+              canFoldMembershipDuplicate(candidate, incomingLike)
+            );
+          });
+          if (foldable.length === 1) {
+            existingRow = foldable[0];
+            entityId = existingRow.id;
+          }
+        }
+        before = existingRow;
+        if (existingRow && existingRow.id !== m.id) {
+          const mergedType =
+            isSchoolAttendanceDuplicateType(existingRow.organizationType ?? m.organizationType, existingRow.type) &&
+            isSchoolAttendanceDuplicateType(existingRow.organizationType ?? m.organizationType, m.type) &&
+            (existingRow.type === "enrolled" || m.type === "enrolled")
+              ? "enrolled"
+              : existingRow.type;
+          const incomingStartYear = m.startYear ?? (m.startDate ? Number(m.startDate.slice(0, 4)) : null);
+          const incomingEndYear = m.endYear ?? (m.endDate ? Number(m.endDate.slice(0, 4)) : null);
+          const mergedStartBasis = pickStrongerBasis(existingRow.startDateBasis, m.startBasis);
+          const mergedEndBasis = pickStrongerBasis(existingRow.endDateBasis, m.endBasis);
+          const mergedEndState = pickStrongerEndState(existingRow.endState, m.endState);
+          await c.query(
+            `UPDATE public."Membership"
+             SET type=$2,
+                 "startDate"=COALESCE($3, "startDate"),
+                 "endDate"=COALESCE($4, "endDate"),
+                 "startYear"=COALESCE($5, "startYear"),
+                 "endYear"=COALESCE($6, "endYear"),
+                 "startDateBasis"=$7,
+                 "endDateBasis"=$8,
+                 "endState"=$9,
+                 "dateEvidence"=COALESCE("dateEvidence",'{}'::jsonb)||$10::jsonb,
+                 "exclusivityGroup"=COALESCE($11, "exclusivityGroup"),
+                 "updatedAt"=clock_timestamp()
+             WHERE id=$1`,
+            [
+              entityId,
+              mergedType,
+              m.startDate ?? null,
+              m.endDate ?? null,
+              incomingStartYear,
+              incomingEndYear,
+              mergedStartBasis,
+              mergedEndBasis,
+              mergedEndState,
+              JSON.stringify(m.evidence ?? {}),
+              m.exclusivityGroup ?? null,
+            ],
+          );
+        } else {
+          await c.query(
+            `INSERT INTO public."Membership" (id,"personId","organizationId",type,"startDate","endDate","startYear","endYear","startDateBasis","endDateBasis","endState","dateEvidence","sourceId","exclusivityGroup","updatedAt") VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,clock_timestamp()) ON CONFLICT(id) DO UPDATE SET type=EXCLUDED.type,"startDate"=EXCLUDED."startDate","endDate"=EXCLUDED."endDate","startYear"=EXCLUDED."startYear","endYear"=EXCLUDED."endYear","startDateBasis"=EXCLUDED."startDateBasis","endDateBasis"=EXCLUDED."endDateBasis","endState"=EXCLUDED."endState","dateEvidence"=COALESCE("Membership"."dateEvidence",'{}'::jsonb)||EXCLUDED."dateEvidence","exclusivityGroup"=EXCLUDED."exclusivityGroup","updatedAt"=clock_timestamp()`,
+            [
+              m.id,
+              m.personId,
+              m.organizationId,
+              m.type,
+              m.startDate ?? null,
+              m.endDate ?? null,
+              m.startYear ?? (m.startDate ? Number(m.startDate.slice(0, 4)) : null),
+              m.endYear ?? (m.endDate ? Number(m.endDate.slice(0, 4)) : null),
+              m.startBasis,
+              m.endBasis,
+              m.endState,
+              m.evidence ?? {},
+              plan.sourceId,
+              m.exclusivityGroup ?? null,
+            ],
+          );
+        }
         await c.query(
           'UPDATE public."Person" SET "updatedAt"=clock_timestamp() WHERE id=$1',
           [m.personId],
@@ -350,7 +461,7 @@ export class BusinessWriter {
         entityId = old?.id ?? stableId("pb", op.personId, op.discipline);
         before = old ?? null;
         await c.query(
-          'INSERT INTO public."PersonalBest" (id,"personId",discipline,mark,"markMillis","sourceId","achievedOn","updatedAt") VALUES($1,$2,$3,$4,$5,$6,$7,clock_timestamp()) ON CONFLICT(id) DO UPDATE SET mark=EXCLUDED.mark,"markMillis"=EXCLUDED."markMillis","sourceId"=EXCLUDED."sourceId","achievedOn"=COALESCE(EXCLUDED."achievedOn",public."PersonalBest"."achievedOn"),"updatedAt"=clock_timestamp()',
+          'INSERT INTO public."PersonalBest" (id,"personId",discipline,mark,"markMillis","sourceId","achievedOn","competitionName","updatedAt") VALUES($1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp()) ON CONFLICT(id) DO UPDATE SET mark=EXCLUDED.mark,"markMillis"=EXCLUDED."markMillis","sourceId"=EXCLUDED."sourceId","achievedOn"=COALESCE(EXCLUDED."achievedOn",public."PersonalBest"."achievedOn"),"competitionName"=COALESCE(EXCLUDED."competitionName",public."PersonalBest"."competitionName"),"updatedAt"=clock_timestamp()',
           [
             entityId,
             op.personId,
@@ -359,6 +470,7 @@ export class BusinessWriter {
             op.markMillis,
             op.sourceId,
             op.achievedOn ?? null,
+            op.competitionName ?? null,
           ],
         );
         await c.query(
