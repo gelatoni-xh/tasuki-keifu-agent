@@ -1254,3 +1254,294 @@ test("resolutionFileSchema validates create_person and informational/ignored res
     }),
   );
 });
+
+test("#103 parallel multi-chunk lightBatch and crossCheck preserve deterministic ordering", async () => {
+  const ctx = baseContext();
+  const requests: ResearchRequest[] = Array.from({ length: 15 }, (_, i) => ({
+    kind: "person_identity",
+    subjectRef: `r${i}`,
+    question: "判断身份",
+    context: { row: { key: `r${i}`, name: `選手${i}` } },
+    allowedIds: [`p${i}`],
+    allowNetwork: false,
+    providedEvidence: [{ sourceId: "src-1", sourceKey: `r${i}` }],
+  }));
+  const state = initialNormalization();
+  for (const r of requests) state.requests[`person_identity:${r.subjectRef}`] = r;
+  let active = 0;
+  let peak = 0;
+  const res = { organizationMap: {}, personMap: {}, findings: [], changes: [], metrics: emptyMetrics() };
+  const next = await lightBatch(
+    "person",
+    state,
+    res,
+    ctx,
+    async (req) => {
+      active++;
+      peak = Math.max(peak, active);
+      const chunkNum = Number(req.subjectRef.match(/#(\d+)\//)?.[1] ?? 1);
+      // Reverse completion order so chunk 3 finishes before chunk 1.
+      await new Promise((resolve) => setTimeout(resolve, (4 - chunkNum) * 15));
+      active--;
+      const items = (
+        req.context as {
+          items: Array<{ itemKey: string; allowedIds: string[]; evidence: Array<{ key: string }> }>;
+        }
+      ).items;
+      return {
+        batchAnswer: {
+          items: items.map((item) => ({
+            itemKey: item.itemKey,
+            verdict: "distinct" as const,
+            targetId: null,
+            evidenceRefs: item.evidence.map((e) => e.key),
+            reason: "独立选手",
+            personAssessments: item.allowedIds.map((candidateId) => ({
+              candidateId,
+              nameRelation: "different" as const,
+              samePersonPlausibility: "low" as const,
+              reason: "不同选手",
+            })),
+          })),
+        },
+        evidence: [],
+      };
+    },
+    { maxItems: 5 },
+    3,
+  );
+  assert.equal(peak, 3, "3 lightBatch chunks should run concurrently at concurrency=3");
+  assert.equal(Object.keys(next.decisions).length, 15);
+  assert.deepEqual(
+    res.metrics.personIdentityTriage?.map((t) => t.subjectRef),
+    Array.from({ length: 15 }, (_, i) => `r${i}`),
+    "triage output must remain in deterministic chunk order",
+  );
+});
+
+test("#103 zero-loss crossCheck skip gate skips clean-org unresolved/distinct triage while keeping deepResearch and all real conflict triggers", async () => {
+  // 1. Clean org + unresolved person_light_batch -> skips crossCheck (0 calls) while STILL running deepResearch (1 call).
+  const batch = baseBatch();
+  batch.rows = [
+    { key: "r1", name: "吉田 悠騎", kana: "ヨシダ ユウキ", organizationKey: "o1", memberships: [], pbs: [] },
+  ];
+  const ctx = baseContext();
+  ctx.people = [
+    { id: "p-near", slug: "p-near", displayNameJa: "吉田悠基", displayNameKana: "ヨシダ ユウキ" },
+  ];
+  ctx.sourceMappings = [];
+  const seenKinds: string[] = [];
+  const res1 = await buildBatchGraph({
+    loadContext: async () => ctx,
+    research: async (req) => {
+      seenKinds.push(req.kind);
+      if (req.kind === "normalization_light") {
+        const item = (req.context as { items: Array<{ itemKey: string; allowedIds: string[]; evidence: Array<{ key: string }> }> }).items[0];
+        return {
+          batchAnswer: {
+            items: [
+              {
+                itemKey: item.itemKey,
+                verdict: "unresolved",
+                targetId: null,
+                evidenceRefs: item.evidence.map((e) => e.key),
+                reason: "同音一字差异需深研",
+                personAssessments: [
+                  { candidateId: "p-near", nameRelation: "possible_transcription", samePersonPlausibility: "medium", reason: "一字之差" },
+                ],
+              },
+            ],
+          },
+          evidence: [],
+        };
+      }
+      if (req.kind === "person_identity") {
+        return {
+          answer: {
+            verdict: "distinct",
+            targetId: null,
+            duplicateIds: [],
+            reason: "官方确认不同人",
+            evidence: [{ url: "https://example.org/official", quote: "吉田悠騎" }],
+            corrections: [],
+            split: null,
+          },
+          evidence: [{ url: "https://example.org/official", quote: "吉田悠騎" }],
+        };
+      }
+      throw new Error(`Unexpected call: ${req.kind}`);
+    },
+  }).invoke({ batchId: "b-skip-cc-keep-deep", input: batch, mode: "dry_run" });
+  assert.deepEqual(seenKinds, ["normalization_light", "person_identity"]);
+  assert.equal(res1.plan.findings.filter((f) => f.status === "unresolved").length, 0);
+
+  // 2. Cross-type exact-name org collision MUST still trigger crossCheck.
+  const collisionCtx = structuredClone(ctx);
+  collisionCtx.organizations.push({
+    id: "org-agu-corp",
+    slug: "agu-corp",
+    nameJa: "青山学院大学",
+    type: "corporate_team",
+  });
+  let collisionCrossCalls = 0;
+  await buildBatchGraph({
+    loadContext: async () => collisionCtx,
+    research: async (req) => {
+      if (req.kind === "normalization_cross_check") {
+        collisionCrossCalls++;
+        return { crossAnswer: { issues: [] }, evidence: [] };
+      }
+      if (req.kind === "normalization_light") {
+        const item = (req.context as { items: Array<{ itemKey: string; evidence: Array<{ key: string }> }> }).items[0];
+        return {
+          batchAnswer: {
+            items: [
+              {
+                itemKey: item.itemKey,
+                verdict: "distinct",
+                targetId: null,
+                evidenceRefs: item.evidence.map((e) => e.key),
+                reason: "不同人",
+                personAssessments: [
+                  { candidateId: "p-near", nameRelation: "different", samePersonPlausibility: "low", reason: "不同人" },
+                ],
+              },
+            ],
+          },
+          evidence: [],
+        };
+      }
+      throw new Error(`Unexpected call: ${req.kind}`);
+    },
+  }).invoke({ batchId: "b-org-collision", input: batch, mode: "dry_run" });
+  assert.equal(collisionCrossCalls, 1, "cross-type org exact-name collision must still invoke crossCheck");
+
+  // 3. Rule-matched person with competing strict-same-name person, sourcedTimelineConflict, or cross-chunk duplicate MUST still invoke crossCheck.
+  const strictBatch = baseBatch();
+  strictBatch.rows = [
+    { key: "r1", sourceKey: "athlete-1", name: "藤井 雄大", organizationKey: "o1", memberships: [], pbs: [] },
+  ];
+  const strictCtx = baseContext();
+  strictCtx.people = [
+    { id: "p-1", slug: "fujii-1", displayNameJa: "藤井雄大" },
+    { id: "p-2", slug: "fujii-2", displayNameJa: "藤井雄大" },
+  ];
+  const strictState = initialNormalization();
+  const strictResolution = {
+    organizationMap: { o1: "org-agu" },
+    personMap: { r1: "p-1" },
+    findings: [],
+    changes: [],
+    metrics: emptyMetrics(),
+  };
+  let strictCalls = 0;
+  await crossCheck(strictBatch, strictCtx, strictState, strictResolution, async () => {
+    strictCalls++;
+    return { crossAnswer: { issues: [] }, evidence: [] };
+  });
+  assert.equal(strictCalls, 1, "competing strict-same-name candidate must trigger crossCheck");
+
+  // 4. Sourced timeline conflict (source-backed endDate before raceDate) MUST trigger crossCheck.
+  const timelineCtx = baseContext();
+  timelineCtx.people = [{ id: "p-1", slug: "taro", displayNameJa: "試験太郎" }];
+  timelineCtx.memberships = [
+    {
+      id: "m-ended",
+      personId: "p-1",
+      organizationId: "org-agu",
+      organizationType: "university",
+      type: "enrolled",
+      startDate: "2020-04-01",
+      endDate: "2024-03-31",
+      startBasis: "source",
+      endBasis: "source",
+      endState: "ended",
+    },
+  ];
+  let timelineCalls = 0;
+  await crossCheck(baseBatch(), timelineCtx, initialNormalization(), strictResolution, async () => {
+    timelineCalls++;
+    return { crossAnswer: { issues: [] }, evidence: [] };
+  });
+  assert.equal(timelineCalls, 1, "sourcedTimelineConflict must trigger crossCheck");
+
+  // 5. Cross-chunk same-race duplicate MUST trigger crossCheck on both chunks.
+  const crossDupBatch = baseBatch();
+  crossDupBatch.organizations = [
+    { key: "o1", name: "青山学院大学", type: "university" },
+    { key: "o2", name: "花王", type: "corporate_team" },
+  ];
+  crossDupBatch.rows = [
+    { key: "r1", name: "試験太郎", organizationKey: "o1", memberships: [], pbs: [] },
+    { key: "r2", name: "試験太郎", organizationKey: "o2", memberships: [], pbs: [] },
+  ];
+  const crossDupRes = {
+    organizationMap: { o1: "org-agu", o2: "org-kao" },
+    personMap: { r1: "p-1", r2: "p-1" },
+    findings: [],
+    changes: [],
+    metrics: emptyMetrics(),
+  };
+  let crossDupCalls = 0;
+  await crossCheck(
+    crossDupBatch,
+    baseContext(),
+    initialNormalization(),
+    crossDupRes,
+    async () => {
+      crossDupCalls++;
+      return { crossAnswer: { issues: [] }, evidence: [] };
+    },
+    { maxRows: 1 },
+    2,
+  );
+  assert.equal(crossDupCalls, 2, "cross-chunk duplicate provisionalPersonId must trigger crossCheck");
+});
+
+test("#103 buildCrossCheckInput omits unrelated weaker typo/homophone candidate history while retaining exact-name rival history", () => {
+  const batch = baseBatch();
+  batch.rows = [
+    { key: "r-clean", name: "伊藤亘輝", kana: "イトウ コウキ", organizationKey: "o1", memberships: [], pbs: [] },
+    { key: "r-rival", name: "藤井雄大", kana: "フジイ ユウダイ", organizationKey: "o1", memberships: [], pbs: [] },
+  ];
+  const ctx = baseContext();
+  ctx.people = [
+    { id: "p-ito-real", slug: "ito-real", displayNameJa: "伊藤亘輝", displayNameKana: "イトウ コウキ" },
+    { id: "p-ito-typo", slug: "ito-typo", displayNameJa: "伊藤光輝", displayNameKana: "イトウ コウキ" },
+    { id: "p-fujii-1", slug: "fujii-1", displayNameJa: "藤井雄大", displayNameKana: "フジイ ユウダイ" },
+    { id: "p-fujii-2", slug: "fujii-2", displayNameJa: "藤井雄大", displayNameKana: "フジイ ユウダイ" },
+  ];
+  ctx.memberships = [
+    { id: "m-ito-real", personId: "p-ito-real", organizationId: "org-agu", organizationType: "university", type: "enrolled", startBasis: "unknown", endBasis: "unknown", endState: "unknown" },
+    { id: "m-ito-typo", personId: "p-ito-typo", organizationId: "org-kao", organizationType: "corporate_team", type: "affiliated", startBasis: "unknown", endBasis: "unknown", endState: "unknown" },
+    { id: "m-fujii-2", personId: "p-fujii-2", organizationId: "org-kao", organizationType: "corporate_team", type: "affiliated", startBasis: "unknown", endBasis: "unknown", endState: "unknown" },
+  ];
+  ctx.historicalResults = [
+    { id: "res-ito-typo", personId: "p-ito-typo", organizationId: "org-kao", raceId: "r-old", raceSlug: "old-1", raceName: "旧", isStarter: true, sourceId: "src-1" },
+    { id: "res-fujii-2", personId: "p-fujii-2", organizationId: "org-kao", raceId: "r-old", raceSlug: "old-2", raceName: "旧", isStarter: true, sourceId: "src-1" },
+  ];
+  ctx.sourceMappings = [
+    { sourceId: "src-1", entityType: "person", sourceKey: "k-typo", personId: "p-ito-typo" },
+    { sourceId: "src-1", entityType: "person", sourceKey: "k-fujii-2", personId: "p-fujii-2" },
+  ];
+  const resolution = {
+    organizationMap: { o1: "org-agu" },
+    personMap: { "r-clean": "p-ito-real", "r-rival": "p-fujii-1" },
+    findings: [],
+    changes: [],
+    metrics: emptyMetrics(),
+  };
+  const payload = buildCrossCheckInput(batch, ctx, initialNormalization(), resolution);
+  const cleanRow = payload.rows.find((r) => r.key === "r-clean")!;
+  assert.ok(cleanRow.candidateIds.includes("p-ito-typo"), "weaker candidateId stays listed on row");
+  assert.ok(payload.catalog.people.some((p) => p.id === "p-ito-typo"), "weaker candidate stays in catalog.people");
+  const evKeys = new Set(payload.catalog.evidence.map((e) => e.key));
+  assert.ok(evKeys.has("membership:m-ito-real"), "mapped person keeps membership");
+  assert.ok(!evKeys.has("membership:m-ito-typo"), "unrelated weaker candidate membership must be omitted");
+  assert.ok(!evKeys.has("result:res-ito-typo"), "unrelated weaker candidate history must be omitted");
+  assert.ok(!payload.catalog.sourceMappings.some((m) => m.personId === "p-ito-typo"), "unrelated weaker candidate sourceMapping must be omitted");
+  // Exact-name rival keeps full evidence!
+  assert.ok(evKeys.has("membership:m-fujii-2"), "exact-name rival keeps membership");
+  assert.ok(evKeys.has("result:res-fujii-2"), "exact-name rival keeps historical result");
+  assert.ok(payload.catalog.sourceMappings.some((m) => m.personId === "p-fujii-2"), "exact-name rival keeps sourceMapping");
+});

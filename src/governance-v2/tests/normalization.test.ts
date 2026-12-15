@@ -209,7 +209,11 @@ test("person light triage routes a single plausible transcription to research an
     data.rows[0].name = "吉田悠騎"; data.rows[0].kana = "ヨシダユウキ";
     ctx.people = [{ id: "pa", slug: "a", displayNameJa: scenario === "near_name" ? "吉田悠基" : "義多祐樹", displayNameKana: "ヨシダユウキ" }];
     if (scenario === "weak_unresolved") ctx.people.push({ id: "pb", slug: "b", displayNameJa: "芳田勇紀", displayNameKana: "ヨシダユウキ" });
-    let deepCalls = 0, crossSawAssessment = false;
+    if (scenario === "cross_conflict") {
+      // Cross-type duplicate org forces cross-check so we also verify personAssessments reach cross-check when active.
+      ctx.organizations.push({ id: "o-dup", slug: "school-corp", nameJa: "試験高校", type: "corporate_team" });
+    }
+    let deepCalls = 0, crossCalls = 0, crossSawAssessment = false;
     const research: Researcher = async r => {
       if (r.kind === "person_identity") {
         deepCalls++;
@@ -218,6 +222,7 @@ test("person light triage routes a single plausible transcription to research an
         return { answer: { verdict: "unresolved", targetId: null, duplicateIds: [], reason: "联网后仍不足", evidence: [], corrections: [], split: null }, evidence: [] };
       }
       if (r.kind === "normalization_cross_check") {
+        crossCalls++;
         crossSawAssessment = JSON.stringify(r.context).includes("samePersonPlausibility");
         return { crossAnswer: { issues: scenario === "cross_conflict" ? [{ issueKey: "conflict", issueType: "mapping_conflict", organizationKey: "o", personKeys: ["a"], evidenceRefs: ["source:a"], reason: "独立履历冲突", suggestedAction: "research" }] : [] }, evidence: [] };
       }
@@ -231,7 +236,8 @@ test("person light triage routes a single plausible transcription to research an
     };
     const result = await buildBatchGraph({ loadContext: async () => ctx, research }).invoke({ batchId: "b", input: data, mode: "dry_run" });
     assert.equal(deepCalls, scenario === "near_name" ? 1 : 0, scenario);
-    assert.equal(crossSawAssessment, true);
+    assert.equal(crossCalls, scenario === "cross_conflict" ? 1 : 0, scenario);
+    if (scenario === "cross_conflict") assert.equal(crossSawAssessment, true);
     assert.equal(result.normalization.decisions["person_identity:a"].personAssessments?.length, ctx.people.length);
     assert.equal(result.resolution.metrics.personIdentityTriage?.[0].assessments.length, ctx.people.length);
     if (scenario === "different_name") {

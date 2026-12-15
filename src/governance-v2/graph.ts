@@ -1,3 +1,4 @@
+import { DEFAULT_RESEARCH_CONCURRENCY } from "./config.js";
 import { resolveMembershipOrganizations } from "./membership-organizations.js";
 // 修改节点、连线或路由时，主动提醒用户核对主站观测页的三语 Graph 图例。
 // 阶段性改动可暂缓同步；先确认计划发布的流程版本，再更新公开图并核对实际 diff。
@@ -132,7 +133,7 @@ export function buildMembershipGraph(deps: {
 }) {
   const node = wrapNode(deps);
   const ctxAccess = createContextAccessor(deps.loadContext);
-  const concurrency = deps.researchConcurrency ?? 2;
+  const concurrency = deps.researchConcurrency ?? DEFAULT_RESEARCH_CONCURRENCY;
   return new StateGraph(State)
     .addNode("resolve_membership_organizations", node("resolve_membership_organizations", async s => ({
       resolution: await resolveMembershipOrganizations(s.batchId, s.input, await ctxAccess.get(s), s.resolution, deps.research, concurrency),
@@ -186,7 +187,7 @@ export function buildBatchGraph(deps: {
   const node = wrapNode(deps);
   const ctxAccess = createContextAccessor(deps.loadContext);
   const sharedLoadContext = () => ctxAccess.get();
-  const concurrency = deps.researchConcurrency ?? 2;
+  const concurrency = deps.researchConcurrency ?? DEFAULT_RESEARCH_CONCURRENCY;
   const membershipGraph = buildMembershipGraph({
     ...deps,
     loadContext: sharedLoadContext,
@@ -230,7 +231,7 @@ export function buildBatchGraph(deps: {
     .addNode("organization_light_batch", node("organization_light_batch", async s => {
       const ctx = await ctxAccess.get(s);
       const metrics = structuredClone(s.resolution.metrics), base = { ...s.resolution, metrics };
-      const normalization = await lightBatch("organization", s.normalization, base, ctx, deps.research);
+      const normalization = await lightBatch("organization", s.normalization, base, ctx, deps.research, undefined, concurrency);
       return { normalization, resolution: await projectNormalization(s.batchId, s.input, ctx, normalization, metrics, false) };
     }))
     .addNode("person_rules", node("person_rules", async s => {
@@ -242,19 +243,19 @@ export function buildBatchGraph(deps: {
     .addNode("person_light_batch", node("person_light_batch", async s => {
       const ctx = await ctxAccess.get(s);
       const metrics = structuredClone(s.resolution.metrics), base = { ...s.resolution, metrics };
-      const normalization = await lightBatch("person", s.normalization, base, ctx, deps.research);
+      const normalization = await lightBatch("person", s.normalization, base, ctx, deps.research, undefined, concurrency);
       return { normalization, resolution: await projectNormalization(s.batchId, s.input, ctx, normalization, metrics, true) };
     }))
     .addNode("prepare_cross_check", node("prepare_cross_check", s => ({ normalization: structuredClone(s.normalization) })))
     .addNode("normalization_cross_check", node("normalization_cross_check", async s => {
       const resolution = structuredClone(s.resolution);
-      return { resolution, normalization: await crossCheck(s.input, await ctxAccess.get(s), s.normalization, resolution, deps.research) };
+      return { resolution, normalization: await crossCheck(s.input, await ctxAccess.get(s), s.normalization, resolution, deps.research, undefined, concurrency) };
     }))
     .addNode("validate_cross_check", node("validate_cross_check", async s => ({ normalization: validateCrossCheck(s.input, s.normalization, await ctxAccess.get(s)) })))
     .addNode("organization_adjudication", node("organization_adjudication", async s => {
       const ctx = await ctxAccess.get(s);
       const metrics = structuredClone(s.resolution.metrics), base = { ...s.resolution, metrics };
-      const normalization = await adjudicate(s.input, ctx, s.normalization, base, deps.research);
+      const normalization = await adjudicate(s.input, ctx, s.normalization, base, deps.research, undefined, concurrency);
       return { normalization, resolution: await projectNormalization(s.batchId, s.input, ctx, normalization, metrics, true) };
     }))
     .addNode("organization_network_research", node("organization_network_research", async s => {
@@ -266,7 +267,7 @@ export function buildBatchGraph(deps: {
     .addNode("affected_person_reassessment", node("affected_person_reassessment", async s => {
       const ctx = await ctxAccess.get(s);
       const metrics = structuredClone(s.resolution.metrics), base = { ...s.resolution, metrics };
-      const normalization = await reassess(s.input, ctx, s.normalization, base, deps.research);
+      const normalization = await reassess(s.input, ctx, s.normalization, base, deps.research, undefined, concurrency);
       return { normalization, resolution: await projectNormalization(s.batchId, s.input, ctx, normalization, metrics, true) };
     }))
     .addNode("normalization_deep_research", node("normalization_deep_research", async s => {

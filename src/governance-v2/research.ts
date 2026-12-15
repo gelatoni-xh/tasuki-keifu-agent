@@ -83,16 +83,36 @@ export const crossAnswerSchema = z.object({ issues: z.array(z.object({
   evidenceRefs: z.array(z.string()), reason: z.string().min(1),
   suggestedAction: z.enum(["keep", "review_organization", "research", "unresolved"]),
 }).strict()) }).strict();
+export const MAX_SCHEMA_ENUM_REFS = 250;
+
 // Constrain the wire contract to source keys, never provisional/catalog entity IDs.
+// When evidence catalogs exceed MAX_SCHEMA_ENUM_REFS, omit the huge wire-level enum
+// to avoid duplicating hundreds of CUIDs into the JSON Schema grammar while still
+// strictly enforcing the exact allowlist in post-parse Zod validation.
 function crossSchemaFor(context: unknown) {
   const scope = context as { rows?: Array<{ key: string }>; organizations?: Array<{ key: string }>; catalog?: { evidence?: Array<{ key: string }> } };
   const keys = (items?: Array<{ key: string }>) => [...new Set(items?.map(i => i.key) ?? [])];
   const rows = keys(scope?.rows), organizations = keys(scope?.organizations), refs = keys(scope?.catalog?.evidence);
+  const refSet = new Set(refs);
+  const useRefEnum = refs.length > 0 && refs.length <= MAX_SCHEMA_ENUM_REFS;
   return z.object({ issues: z.array(crossAnswerSchema.shape.issues.element.extend({
     personKeys: z.array(rows.length ? z.enum(rows) : z.string()).describe("Source rows[].key values for this organization; never person IDs"),
     organizationKey: (organizations.length ? z.enum(organizations) : z.string()).describe("One source organizations[].key; split issues involving different organizations"),
-    evidenceRefs: z.array(refs.length ? z.enum(refs) : z.string()),
-  })) }).strict();
+    evidenceRefs: z.array(useRefEnum ? z.enum(refs) : z.string()).describe("Keys from catalog.evidence"),
+  })) }).strict().superRefine((answer, ctx) => {
+    if (!refs.length) return;
+    for (const [index, issue] of answer.issues.entries()) {
+      for (const [refIdx, ref] of issue.evidenceRefs.entries()) {
+        if (!refSet.has(ref)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["issues", index, "evidenceRefs", refIdx],
+            message: "Unknown evidenceRef outside catalog.evidence",
+          });
+        }
+      }
+    }
+  });
 }
 type BatchScope = { itemKey: string; allowedIds: string[]; evidence: Array<{ key: string }>;
   context?: { row?: { birthDate?: string }; candidates?: Array<{ id: string; birthDate?: string }> } };
@@ -100,12 +120,13 @@ function batchSchemaFor(context: unknown) {
   const items = (context as { items?: BatchScope[] })?.items ?? [];
   const keys = items.map(i => i.itemKey), ids = [...new Set(items.flatMap(i => i.allowedIds))];
   const refs = [...new Set(items.flatMap(i => i.evidence.map(e => e.key)))];
+  const useRefEnum = refs.length > 0 && refs.length <= MAX_SCHEMA_ENUM_REFS;
   const personBatch = items.length > 0 && items.every(i => i.itemKey.startsWith("person_identity:"));
   const assessments = z.array(personAssessmentSchema.extend({ candidateId: ids.length ? z.enum(ids) : z.string() }));
   const itemSchema = batchAnswerSchema.shape.items.element.extend({
     itemKey: keys.length ? z.enum(keys) : z.string(),
     targetId: ids.length ? z.enum(ids).nullable() : z.null(),
-    evidenceRefs: refs.length ? z.array(z.enum(refs)) : z.array(z.string()).max(0),
+    evidenceRefs: refs.length ? z.array(useRefEnum ? z.enum(refs) : z.string()) : z.array(z.string()).max(0),
     personAssessments: assessments,
   });
   const outputItemSchema = personBatch

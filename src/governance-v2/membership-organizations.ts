@@ -1,3 +1,4 @@
+import { DEFAULT_RESEARCH_CONCURRENCY } from "./config.js";
 import { emptyMetrics, type BatchInput, type Context, type Resolution } from "./contracts.js";
 import { initialNormalization, lightBatch, projectNormalization, researchOrganizations } from "./normalization.js";
 import { isMembershipOrganizationType } from "./rules.js";
@@ -6,7 +7,7 @@ import type { Researcher } from "./research.js";
 // Standalone prerequisites only: do not reassess people, run cross-checks, or merge organizations.
 // Source names and historical membership are evidence, never a name-similarity authorization.
 export async function resolveMembershipOrganizations(
-  batchId: string, input: BatchInput, context: Context, existing: Resolution, research: Researcher, concurrency = 2,
+  batchId: string, input: BatchInput, context: Context, existing: Resolution, research: Researcher, concurrency = DEFAULT_RESEARCH_CONCURRENCY,
 ): Promise<Resolution> {
   const needed = new Set(input.rows.filter(row => existing.personMap[row.key]).flatMap(row => [
     ...row.memberships.map(hint => hint.organizationKey), ...(row.organizationKey ? [row.organizationKey] : []),
@@ -21,7 +22,7 @@ export async function resolveMembershipOrganizations(
   const metrics = structuredClone(existing.metrics ?? emptyMetrics());
   const project = () => projectNormalization(batchId, scopedInput, orgContext, state, metrics, false, true);
   let projected = await project();
-  state = await lightBatch("organization", state, projected, orgContext, research);
+  state = await lightBatch("organization", state, projected, orgContext, research, undefined, concurrency);
   projected = await project();
   state.pendingOrganizationKeys = Object.values(state.requests).filter(request => {
     const verdict = state.decisions[`organization_identity:${request.subjectRef}`]?.answer?.verdict;
