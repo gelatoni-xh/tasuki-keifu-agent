@@ -4,9 +4,30 @@ import type { Researcher, ResearchOutcome } from "./research.js";
 import { fingerprint } from "./rules.js";
 
 type Entry = { outcome: ResearchOutcome; metrics: Metrics };
+
+const TERMINAL_STOP_REASONS = new Set([
+  "research_budget_exhausted",
+  "research_not_configured",
+  "research_has_no_verified_source_reference",
+  "research_scope_too_large",
+  "identity_footprint_too_large",
+]);
+
+export function isTransientResearchFailure(outcome: ResearchOutcome): boolean {
+  if (outcome.answer || outcome.batchAnswer || outcome.crossAnswer) return false;
+  const reason = outcome.stopReason ?? "";
+  if (!reason || TERMINAL_STOP_REASONS.has(reason)) return false;
+  return (
+    reason === "research_timeout" ||
+    /^research_http_(408|409|429|5\d\d)$/.test(reason) ||
+    reason === "research_unusable_response" ||
+    reason === "research_response_incomplete"
+  );
+}
+
 // Persist each completed response before the graph node can publish its state.
-// A crash before this journal commit may still consume an upstream request; its
-// reservation remains visible and prevents unlimited recovery calls.
+// Transient upstream/transport failures are never cached as terminal hits so
+// explicit task retries always re-execute failed calls cleanly.
 export function journalResearch(db: GovernanceDB, task: Task, attemptId: string,
   policy: unknown, research: Researcher): Researcher {
   return async (request, metrics) => {
@@ -19,7 +40,15 @@ export function journalResearch(db: GovernanceDB, task: Task, attemptId: string,
       [attemptId, callId],
     )).rows[0]?.entry as Entry | undefined);
     let entry = cached;
-    if (!entry || (!entry.outcome.retryExhausted && !entry.outcome.answer && !entry.outcome.batchAnswer && !entry.outcome.crossAnswer && !["research_budget_exhausted", "research_not_configured", "research_has_no_verified_source_reference", "research_scope_too_large", "identity_footprint_too_large"].includes(entry.outcome.stopReason ?? ""))) {
+    if (
+      !entry ||
+      isTransientResearchFailure(entry.outcome) ||
+      (!entry.outcome.retryExhausted &&
+        !entry.outcome.answer &&
+        !entry.outcome.batchAnswer &&
+        !entry.outcome.crossAnswer &&
+        !TERMINAL_STOP_REASONS.has(entry.outcome.stopReason ?? ""))
+    ) {
       const usage = emptyMetrics();
       const outcome = await research(request, usage);
       if (cached) {
@@ -31,11 +60,13 @@ export function journalResearch(db: GovernanceDB, task: Task, attemptId: string,
         usage.researchCalls = [...cached.metrics.researchCalls ?? [], ...usage.researchCalls ?? []];
       }
       entry = { outcome, metrics: usage };
-      await db.fenced(task, c => c.query(
-        `UPDATE governance."BatchAttempt" SET metrics=jsonb_set(COALESCE(metrics,'{}'::jsonb),
-          '{modelJournal}',COALESCE(metrics->'modelJournal','{}'::jsonb)||jsonb_build_object($2::text,$3::jsonb)) WHERE id=$1`,
-        [attemptId, callId, JSON.stringify(entry)],
-      ));
+      if (!isTransientResearchFailure(outcome)) {
+        await db.fenced(task, c => c.query(
+          `UPDATE governance."BatchAttempt" SET metrics=jsonb_set(COALESCE(metrics,'{}'::jsonb),
+            '{modelJournal}',COALESCE(metrics->'modelJournal','{}'::jsonb)||jsonb_build_object($2::text,$3::jsonb)) WHERE id=$1`,
+          [attemptId, callId, JSON.stringify(entry)],
+        ));
+      }
     }
     if (!(metrics.accountedCallIds ??= []).includes(callId)) {
       // 恢复路径可能多次读取同一结果，但本次 execution 指标只累计一次。
