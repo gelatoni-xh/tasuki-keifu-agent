@@ -196,6 +196,60 @@ test("corporate-team identity merge ignores non-conflicting university history",
   assert.equal(result.metrics.normalizationRuleMatches?.[0]?.rule, "non_conflicting_corporate_team_identity_merge");
 });
 
+test("corporate-team identity merge blocks distinct universities/high-schools even without dates", async () => {
+  const data = input();
+  data.organizations = [{ key: "o", name: "NTN", type: "corporate_team" }];
+  data.rows = [{ key: "sakai", name: "酒井健成", organizationKey: "o", memberships: [], pbs: [] }];
+  const ctx = context();
+  ctx.organizations = [
+    { id: "ntn", slug: "ntn", nameJa: "NTN", type: "corporate_team" },
+    { id: "kanagawa", slug: "kanagawa", nameJa: "神奈川大学", type: "university" },
+    { id: "kokushikan", slug: "kokushikan", nameJa: "国士舘大学", type: "university" },
+  ];
+  ctx.people = [
+    { id: "kensei", slug: "kensei-sakai", displayNameJa: "酒井健成", birthDate: "2003-10-20" },
+    { id: "takeru", slug: "takeru-sakai", displayNameJa: "酒井健成" },
+  ];
+  ctx.memberships = [
+    { id: "m1", personId: "kensei", organizationId: "ntn", organizationType: "corporate_team", type: "affiliated", startBasis: "source", endBasis: "unknown", startDate: "2026-04-01", endState: "ongoing" },
+    { id: "m2", personId: "kensei", organizationId: "kanagawa", organizationType: "university", type: "enrolled", startBasis: "source", endBasis: "source", startDate: "2022-04-01", endDate: "2026-03-31", endState: "ended" },
+    { id: "m3", personId: "takeru", organizationId: "kokushikan", organizationType: "university", type: "enrolled", startBasis: "unknown", endBasis: "source", endDate: "2026-03-31", endState: "ended" },
+  ];
+  const result = await normalizePeople(
+    "b", data, ctx,
+    { organizationMap: { o: "ntn" }, personMap: {}, findings: [], changes: [], metrics: emptyMetrics() },
+    async () => { throw new Error("contextual match to NTN should not require research"); },
+  );
+  assert.equal(result.personMap.sakai, "kensei");
+  assert.equal(result.changes.some(c => c.operation.kind === "merge_person"), false);
+});
+
+test("corporate-team identity merge blocks candidates with overlapping historical raceId", async () => {
+  const data = input();
+  data.organizations = [{ key: "o", name: "NTN", type: "corporate_team" }];
+  data.rows = [{ key: "sakai", name: "酒井健成", organizationKey: "o", memberships: [], pbs: [] }];
+  const ctx = context();
+  ctx.organizations = [{ id: "ntn", slug: "ntn", nameJa: "NTN", type: "corporate_team" }];
+  ctx.people = [
+    { id: "p1", slug: "p1", displayNameJa: "酒井健成" },
+    { id: "p2", slug: "p2", displayNameJa: "酒井健成" },
+  ];
+  ctx.memberships = [
+    { id: "m1", personId: "p1", organizationId: "ntn", organizationType: "corporate_team", type: "affiliated", startBasis: "unknown", endBasis: "unknown", endState: "ongoing" },
+  ];
+  ctx.historicalResults = [
+    { id: "h1", personId: "p1", organizationId: "ntn", raceId: "same-race", raceSlug: "same-race", raceName: "同场", raceDate: "2025-11-01" },
+    { id: "h2", personId: "p2", organizationId: "other", raceId: "same-race", raceSlug: "same-race", raceName: "同场", raceDate: "2025-11-01" },
+  ];
+  const result = await normalizePeople(
+    "b", data, ctx,
+    { organizationMap: { o: "ntn" }, personMap: {}, findings: [], changes: [], metrics: emptyMetrics() },
+    async () => { throw new Error("contextual match to NTN should not require research"); },
+  );
+  assert.equal(result.personMap.sakai, "p1");
+  assert.equal(result.changes.some(c => c.operation.kind === "merge_person"), false);
+});
+
 function items(r: ResearchRequest) { return (r.context as { items: Array<{ itemKey: string; allowedIds: string[]; evidence: Array<{ key: string }> }> }).items; }
 const match: Researcher = async r => r.kind === "person_identity"
   ? { answer: { verdict: "unresolved", targetId: null, duplicateIds: [], reason: "独立冲突需保留待确认", evidence: [], corrections: [], split: null }, evidence: [] }
