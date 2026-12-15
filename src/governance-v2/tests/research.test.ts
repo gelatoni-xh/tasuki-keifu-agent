@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createResearcher, MAX_SCHEMA_ENUM_REFS } from "../research.js";
+import {
+  computeResearchRetryDelayMs,
+  createResearcher,
+  MAX_SCHEMA_ENUM_REFS,
+  parseRetryAfterMs,
+} from "../research.js";
+import { isTransientResearchFailure, journalResearch } from "../research-journal.js";
 import { emptyMetrics } from "../contracts.js";
 import { withBusinessResearchContext } from "../research-context.js";
 import type { GovernanceDB } from "../database.js";
@@ -885,4 +891,101 @@ test("crossSchemaFor and batchSchemaFor omit wire evidenceRefs enum above MAX_SC
   } finally {
     globalThis.fetch = original;
   }
+});
+
+test("parseRetryAfterMs and computeResearchRetryDelayMs honor Retry-After (capped at 60s) and transport backoff", async () => {
+  const now = Date.UTC(2026, 11, 15, 10, 0, 0);
+  assert.equal(parseRetryAfterMs({ "retry-after": "60" }, now), 60_000);
+  assert.equal(parseRetryAfterMs({ "retry-after": "180" }, now), 60_000);
+  assert.equal(
+    parseRetryAfterMs({ "retry-after": new Date(now + 15_000).toUTCString() }, now),
+    15_000,
+  );
+  assert.equal(parseRetryAfterMs(undefined, now), null);
+
+  assert.equal(
+    computeResearchRetryDelayMs(2, "research_http_502", { responseHeaders: { "retry-after": "60" } } as never, now),
+    60_000,
+  );
+  assert.equal(computeResearchRetryDelayMs(2, "research_http_502", undefined, now), 1_000);
+  assert.equal(computeResearchRetryDelayMs(3, "research_http_502", undefined, now), 2_000);
+  assert.equal(computeResearchRetryDelayMs(2, "research_returned_unknown_target", undefined, now), 250);
+
+  const original = globalThis.fetch;
+  const delays: number[] = [];
+  try {
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls++;
+      if (calls === 1) return new Response("bad gateway", { status: 502, headers: { "retry-after": "45" } });
+      return new Response(
+        JSON.stringify({
+          output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify({ ...answer, verdict: "unresolved", targetId: null, evidence: [] }) }] }],
+        }),
+      );
+    };
+    const res = await createResearcher({
+      apiKey: "test",
+      model: "mock",
+      timeoutMs: 1000,
+      sleep: async ms => { delays.push(ms); },
+    })(request, emptyMetrics());
+    assert.equal(calls, 2);
+    assert.deepEqual(delays, [45_000]);
+    assert.equal(res.answer?.verdict, "unresolved");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("journalResearch does not cache transient research failures and re-executes legacy cached 502s", async () => {
+  assert.equal(isTransientResearchFailure({ stopReason: "research_http_502", retryExhausted: true, evidence: [] }), true);
+  assert.equal(isTransientResearchFailure({ stopReason: "research_unusable_response", retryExhausted: true, evidence: [] }), true);
+  assert.equal(isTransientResearchFailure({ stopReason: "research_budget_exhausted", evidence: [] }), false);
+  const matchedAnswer = { ...answer, verdict: "match" as const };
+  assert.equal(isTransientResearchFailure({ answer: matchedAnswer, evidence: [] }), false);
+
+  const store = new Map<string, unknown>();
+  const fakeDb = {
+    fenced: async <T>(_task: unknown, fn: (c: { query: (sql: string, params: unknown[]) => Promise<{ rows: Array<{ entry?: unknown }> }> }) => Promise<T>) =>
+      fn({
+        query: async (sql, params) => {
+          if (sql.startsWith("SELECT")) {
+            const key = String(params[1]);
+            return { rows: [{ entry: store.get(key) }] };
+          }
+          const key = String(params[1]);
+          store.set(key, JSON.parse(String(params[2])));
+          return { rows: [] };
+        },
+      }),
+  } as unknown as GovernanceDB;
+  const fakeTask = { id: "t1", leaseToken: "tok" } as never;
+
+  let calls = 0;
+  const wrapped = journalResearch(fakeDb, fakeTask, "att-1", { v: 1 }, async () => {
+    calls++;
+    if (calls === 1) return { stopReason: "research_http_502", retryExhausted: true, evidence: [] };
+    return { answer: matchedAnswer, evidence: [] };
+  });
+
+  const first = await wrapped(request, emptyMetrics());
+  assert.equal(first.stopReason, "research_http_502");
+  assert.equal(store.size, 0, "transient failure must not be persisted to modelJournal");
+
+  const second = await wrapped(request, emptyMetrics());
+  assert.equal(second.answer?.verdict, "match");
+  assert.equal(calls, 2);
+  assert.equal(store.size, 1, "successful outcome must be persisted to modelJournal");
+
+  const third = await wrapped(request, emptyMetrics());
+  assert.equal(third.answer?.verdict, "match");
+  assert.equal(calls, 2, "subsequent call must replay cached success");
+
+  // Simulate a legacy DB row that already cached a 502 failure before this fix.
+  const onlyKey = [...store.keys()][0]!;
+  store.set(onlyKey, { outcome: { stopReason: "research_http_502", retryExhausted: true, evidence: [] }, metrics: emptyMetrics() });
+  const fourth = await wrapped(request, emptyMetrics());
+  assert.equal(fourth.answer?.verdict, "match");
+  assert.equal(calls, 3, "legacy cached transient failure must be bypassed and re-executed");
 });

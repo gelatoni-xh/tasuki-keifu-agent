@@ -197,8 +197,10 @@ export type ResearchConfig = {
   maxRequests?: number;
   inputCostPerMillionUsd?: number;
   outputCostPerMillionUsd?: number;
-  /** @deprecated Batch-level reservations are no longer used. */
+  /** @deprecated Batch-level reservations are intentionally unlimited. */
   reserve?: (kind: ResearchRequest["kind"], retry?: boolean) => Promise<boolean>;
+  /** Optional sleep hook for deterministic retry backoff testing. */
+  sleep?: (ms: number) => Promise<void>;
 };
 type ResearchResponse = {
   id?: string;
@@ -593,10 +595,12 @@ export function createResearcher(config: ResearchConfig): Researcher {
       console.info(JSON.stringify({ event: "governance_research_call", ...call }));
     }
   };
+  const sleep = config.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
   return async (request, metrics) => {
     let retryReason: string | undefined;
+    let nextDelayMs = 0;
     for (let attemptNo = 1; attemptNo <= MAX_RESEARCH_ATTEMPTS; attemptNo++) {
-      if (attemptNo > 1) await new Promise(resolve => setTimeout(resolve, 250 * 2 ** (attemptNo - 2)));
+      if (attemptNo > 1 && nextDelayMs > 0) await sleep(nextDelayMs);
       const outcome = await once(request, metrics, attemptNo, retryReason);
       const call = metrics.researchCalls?.at(-1);
       const reason = outcome.stopReason;
@@ -612,10 +616,46 @@ export function createResearcher(config: ResearchConfig): Researcher {
         console.info(JSON.stringify({ event: "governance_research_retry_exhausted", category: request.kind, attempts: attemptNo, stopReason: reason }));
         return { ...outcome, retryExhausted: true };
       }
+      nextDelayMs = computeResearchRetryDelayMs(attemptNo + 1, reason, call);
       retryReason = call?.diagnostic ? `${call.diagnostic.code}: ${JSON.stringify(call.diagnostic.issues ?? [])}` : reason;
     }
     throw new Error("Unreachable research retry state");
   };
+}
+
+const MAX_RETRY_AFTER_MS = 60_000;
+
+export function parseRetryAfterMs(
+  responseHeaders?: Record<string, string>,
+  nowMs = Date.now(),
+): number | null {
+  const raw = responseHeaders?.["retry-after"]?.trim();
+  if (!raw) return null;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const ms = Math.round(Number(raw) * 1000);
+    return Number.isFinite(ms) ? Math.max(0, Math.min(ms, MAX_RETRY_AFTER_MS)) : null;
+  }
+  const dateMs = Date.parse(raw);
+  if (!Number.isNaN(dateMs)) {
+    return Math.max(0, Math.min(dateMs - nowMs, MAX_RETRY_AFTER_MS));
+  }
+  return null;
+}
+
+export function computeResearchRetryDelayMs(
+  nextAttemptNo: number,
+  reason: string | undefined,
+  call?: NonNullable<Metrics["researchCalls"]>[number],
+  nowMs = Date.now(),
+): number {
+  const isTransportFailure =
+    reason === "research_timeout" ||
+    /^research_http_(408|409|429|5\d\d)$/.test(reason ?? "") ||
+    (reason === "research_unusable_response" &&
+      ["response_stream", "request"].includes(call?.diagnostic?.phase ?? ""));
+  const baseMs = (isTransportFailure ? 1_000 : 250) * 2 ** Math.max(0, nextAttemptNo - 2);
+  const retryAfterMs = parseRetryAfterMs(call?.responseHeaders, nowMs);
+  return retryAfterMs !== null ? Math.max(baseMs, retryAfterMs) : baseMs;
 }
 function stop(reason: string, metrics: Metrics): ResearchOutcome {
   metrics.stoppedReasons.push(reason);
