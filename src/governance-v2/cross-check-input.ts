@@ -12,10 +12,10 @@ type HistoricalResult = NonNullable<Context["historicalResults"]>[number];
 type HistoricalReference = NonNullable<Context["historicalReferences"]>[number];
 import type { NormalizationState } from "./normalization.js";
 import {
+  isExactPersonDisplayNameMatch,
   isFormalOrganizationType,
   isOrganizationAbbreviationRecallMatch,
   isPersonRecallMatch,
-  isStrictPersonNameMatch,
   normalizeName,
   normalizeOrganizationName,
 } from "./rules.js";
@@ -303,7 +303,7 @@ export function buildCrossCheckInput(input: BatchInput, ctx: Context,
     // full historical results/references dumped for every unrelated candidate; exact same-name rivals still do.
     const hasCompetingStrictName =
       !!provisionalPersonId &&
-      candidates.some(p => p.id !== provisionalPersonId && isStrictPersonNameMatch(row, p));
+      candidates.some(p => p.id !== provisionalPersonId && isExactPersonDisplayNameMatch(row, p));
     const isContested =
       requestKeys.has(`person_identity:${row.key}`) ||
       warningSubjects.has(row.key) ||

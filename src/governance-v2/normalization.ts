@@ -15,9 +15,9 @@ import {
   compactRowForLlm,
 } from "./cross-check-input.js";
 import {
+  isExactPersonDisplayNameMatch,
   isFormalOrganizationType,
   isOrganizationAbbreviationRecallMatch,
-  isStrictPersonNameMatch,
   normalizeName,
   normalizeOrganizationName,
 } from "./rules.js";
@@ -640,7 +640,7 @@ export function chunkNeedsCrossCheck(
         context.items.some((i) => i.itemKey === `person_identity:${row.key}`);
       if (
         !inRequests &&
-        ctx.people.some((p) => p.id !== row.provisionalPersonId && isStrictPersonNameMatch(rawRow, p))
+        ctx.people.some((p) => p.id !== row.provisionalPersonId && isExactPersonDisplayNameMatch(rawRow, p))
       ) {
         return true;
       }
