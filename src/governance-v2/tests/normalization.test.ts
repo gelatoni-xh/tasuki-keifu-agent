@@ -805,3 +805,22 @@ test("kanji variant candidates are recalled for triage without auto-merging on e
   assert.deepEqual(seenCandidates, [["p-variant"]]);
   assert.ok(result.findings.some(f => f.subjectRef === "v1" && f.status === "unresolved"));
 });
+
+test("normalization deep research treats research_has_no_verified_source_reference as a soft stop", async () => {
+  const data = input();
+  data.rows = [{ key: "v1", name: "野崎翔太郎", organizationKey: "o", memberships: [], pbs: [] }];
+  const ctx = context();
+  ctx.people = [{ id: "p-variant", slug: "nozaki", displayNameJa: "野﨑翔太郎" }];
+  const result = await normalizePeople(
+    "b",
+    data,
+    ctx,
+    { organizationMap: { o: "o1" }, personMap: {}, findings: [], changes: [], metrics: emptyMetrics() },
+    async (req) => ({
+      stopReason: req.allowNetwork ? "research_has_no_verified_source_reference" : "pending_normalization",
+      evidence: [],
+    }),
+    true,
+  );
+  assert.ok(result.findings.some(f => f.subjectRef === "v1" && f.status === "unresolved"));
+});

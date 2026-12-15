@@ -1037,7 +1037,7 @@ export async function deepResearch(state: NormalizationState, resolution: Resolu
   for (let i = 0; i < eligibleEntries.length; i++) {
     const { r, decision } = eligibleEntries[i];
     const outcome = outcomes[i];
-    if (!outcome.answer && !["research_budget_exhausted", "research_not_configured", "research_scope_too_large", "identity_footprint_too_large"].includes(outcome.stopReason ?? ""))
+    if (!outcome.answer && !["research_budget_exhausted", "research_not_configured", "research_scope_too_large", "identity_footprint_too_large", "research_has_no_verified_source_reference"].includes(outcome.stopReason ?? ""))
       throw new Error(`Deep research model failure: ${outcome.stopReason ?? "missing_answer"}`);
     next.decisions[keyOf(r)] = { ...outcome, ...(decision?.personAssessments ? { personAssessments: decision.personAssessments } : {}) }; count++;
     if (outcome.answer && outcome.answer.verdict !== "unresolved") resolved++;
