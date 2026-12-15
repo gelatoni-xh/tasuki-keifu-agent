@@ -1,4 +1,4 @@
-import { canonicalAssociation, decideAssociation } from "./registration.js";
+import { canonicalAssociation, decideAssociation, effectiveAssociationAfterMerge } from "./registration.js";
 import { mapWithConcurrency } from "./config.js";
 // 修改履历或个人事实的规则、冲突分组与裁决门槛时，主动提醒用户评估观测页三语节点说明。
 // 未形成待发布版本时可暂缓更新图例，发布前须按实际规则 diff 再核对。
@@ -1305,12 +1305,14 @@ export function verifyFacts(
         !res.findings.some(f => f.subjectRef === r.key && f.status === "unresolved"));
       const conflictingRows = new Set(rows.map(r => canonicalAssociation(r.registeredPrefecture!) ?? r.registeredPrefecture)).size > 1;
       const people = ctx.people.filter(p => canonicalEntity(res, p.id, "person") === personId);
-      const person = people.find(p => p.id === personId) ?? people[0];
+      const merged = effectiveAssociationAfterMerge(people, personId);
       const evidence = people.flatMap(p => p.registeredAssociationEvidence ?? []);
       const asOf = ctx.associationSourceDate ?? ctx.raceDate;
       const decision = conflictingRows
         ? { action: "unresolved", reason: "同一批次的同人存在不同登录陆协。" }
-        : decideAssociation(person?.registeredPrefecture, value ?? row.registeredPrefecture, asOf, evidence, ctx.source.reliability);
+        : merged.conflictReason
+          ? { action: "unresolved", reason: merged.conflictReason }
+          : decideAssociation(merged.value, value ?? row.registeredPrefecture, asOf, evidence, ctx.source.reliability);
       if (decision.action === "unresolved") {
         out.findings.push(unresolved(`person_fact_conflict:registeredPrefecture:${personId}:${row.key}`, row.key,
           decision.reason, ctx.source.reliability < 3 ? "insufficient_evidence" : "person_fact_conflict"));
