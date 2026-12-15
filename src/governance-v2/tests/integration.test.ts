@@ -404,18 +404,19 @@ test("payload tampering is detected before governance", async () => {
         "SELECT count(*)::int AS n FROM governance.\"NotificationDelivery\" WHERE kind='batch_alert'",
       )
     ).rows[0].n,
+    0,
+  );
+  assert.equal(
+    (
+      await pool.query(
+        "SELECT count(*)::int AS n FROM governance.\"NotificationDelivery\" WHERE kind='event_summary'",
+      )
+    ).rows[0].n,
     1,
   );
-  const alert = (
-    await pool.query(
-      `SELECT payload FROM governance."NotificationDelivery" WHERE kind='batch_alert'`,
-    )
-  ).rows[0].payload as { summary?: { plannedRows?: number }; batchId?: string };
-  assert.equal(alert.summary?.plannedRows, 1);
-  assert.equal(alert.batchId, (await db.batches(id))[0].id);
 });
 
-test("identity unresolved skips unconfirmed race results and emits a batch alert", async () => {
+test("identity unresolved skips unconfirmed race results and emits only event summary", async () => {
   await pool.query(`INSERT INTO public."Person" (id,slug,"displayNameJa","updatedAt") VALUES('p2','second-athlete','試験太郎',now());
     INSERT INTO public."Membership" (id,"personId","organizationId",type,"updatedAt") VALUES('mp','p','u','enrolled',now()),('mp2','p2','u','enrolled',now());
     DELETE FROM public."SourceReference";`);
@@ -445,7 +446,15 @@ test("identity unresolved skips unconfirmed race results and emits a batch alert
         'SELECT count(*)::int AS n FROM governance."NotificationDelivery"',
       )
     ).rows[0].n,
-    2,
+    1,
+  );
+  assert.equal(
+    (
+      await pool.query(
+        "SELECT count(*)::int AS n FROM governance.\"NotificationDelivery\" WHERE kind='event_summary'",
+      )
+    ).rows[0].n,
+    1,
   );
 });
 

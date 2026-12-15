@@ -21,7 +21,7 @@ import type { PayloadStore } from "./storage.js";
 import { BusinessWriter } from "./writer.js";
 import { buildMembershipOnlyPlan, buildPersonFactsOnlyPlan, buildPlan } from "./agents.js";
 import { normalizeName, normalizeOrganizationName } from "./rules.js";
-import { enqueueReport, needsAttention, type Report } from "./notifications.js";
+import { enqueueReport, type Report } from "./notifications.js";
 import type { GovernanceTracer } from "./tracing.js";
 
 export type RunnerOptions = {
@@ -124,32 +124,6 @@ export class EventRunner {
           `event:${task.id}:failed:${report.completedBatches}`,
           report,
         );
-        const batch = (
-          await c.query(
-            'SELECT id,"recordCount" FROM governance."GovernanceBatch" WHERE "eventTaskId"=$1 AND status=\'failed\' ORDER BY sequence LIMIT 1',
-            [task.id],
-          )
-        ).rows[0];
-        if (batch)
-          await enqueueReport(
-            c,
-            { batchId: batch.id },
-            "batch_alert",
-            `batch:${batch.id}:failure`,
-            {
-              taskId: task.id,
-              batchId: batch.id,
-              mode: task.mode,
-              reason: message,
-              summary: {
-                plannedRows: Number(batch.recordCount ?? 0),
-                importedRows: 0,
-                repairs: 0,
-                plannedRepairs: 0,
-                unresolved: 0,
-              },
-            },
-          );
       });
       throw error;
     } finally {
@@ -307,26 +281,6 @@ export class EventRunner {
             'UPDATE governance."BatchAttempt" SET status=\'succeeded\',"endedAt"=clock_timestamp() WHERE id=$1',
             [attempt.id],
           );
-          if (needsAttention(plan.findings))
-            await enqueueReport(
-              c,
-              { batchId: batch.id },
-              "batch_alert",
-              `batch:${batch.id}:unresolved`,
-              {
-                taskId: task.id,
-                batchId: batch.id,
-                mode: task.mode,
-                summary: plan.summary,
-                unresolved: plan.findings
-                  .filter((f) => f.status === "unresolved")
-                  .map((f) => ({
-                    subjectRef: f.subjectRef,
-                    reason: f.reason,
-                    code: f.code,
-                  })),
-              },
-            );
         });
         await this.cleanupSucceededCheckpoint(attempt.graphThreadId);
         trace?.end("succeeded", {
@@ -392,20 +346,6 @@ export class EventRunner {
           [batchId],
         )
       ).rows[0];
-      const findings = (
-        await c.query(
-          'SELECT reason,"subjectRef","findingCode" AS code FROM governance."GovernanceFinding" WHERE "batchId"=$1 AND "resolutionStatus"=\'unresolved\' AND severity=\'serious\'',
-          [batchId],
-        )
-      ).rows;
-      if (findings.length)
-        await enqueueReport(
-          c,
-          { batchId },
-          "batch_alert",
-          `batch:${batchId}:unresolved`,
-          { taskId: task.id, batchId, unresolved: findings },
-        );
       return updated?.graphThreadId as string | undefined;
     });
     if (threadId) await this.cleanupSucceededCheckpoint(threadId);
