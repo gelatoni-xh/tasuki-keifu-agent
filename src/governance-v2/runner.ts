@@ -1,3 +1,4 @@
+import { DEFAULT_RESEARCH_CONCURRENCY } from "./config.js";
 import { PostgresSaver } from "@langchain/langgraph-checkpoint-postgres";
 import { journalResearch } from "./research-journal.js";
 import { NORMALIZATION_POLICY_VERSION } from "./normalization.js";
@@ -204,7 +205,7 @@ export class EventRunner {
       const graphDeps = {
         loadContext,
         research,
-        researchConcurrency: this.options.researchConcurrency ?? 2,
+        researchConcurrency: this.options.researchConcurrency ?? DEFAULT_RESEARCH_CONCURRENCY,
         checkpointer: this.saver,
         failAfter: this.options.failAfterNode,
         onNode: async (name: string) => {

@@ -12,6 +12,8 @@ type HistoricalResult = NonNullable<Context["historicalResults"]>[number];
 type HistoricalReference = NonNullable<Context["historicalReferences"]>[number];
 import type { NormalizationState } from "./normalization.js";
 import {
+  isExactPersonDisplayNameMatch,
+  isFormalOrganizationType,
   isOrganizationAbbreviationRecallMatch,
   isPersonRecallMatch,
   normalizeName,
@@ -180,11 +182,12 @@ export function buildCrossCheckInput(input: BatchInput, ctx: Context,
       : rowKeys.has(r.subjectRef),
   );
   const requestKeys = new Set(requests.map(r => `${r.kind}:${r.subjectRef}`));
-  const peopleIds = new Set(
+  const provisionalPersonIds = new Set(
     input.rows
       .map(r => resolution.personMap[r.key])
       .filter((id): id is string => !!id),
   );
+  const peopleIds = new Set(provisionalPersonIds);
   const organizationIds = new Set(
     input.organizations
       .map(o => resolution.organizationMap[o.key])
@@ -250,7 +253,23 @@ export function buildCrossCheckInput(input: BatchInput, ctx: Context,
     const provisionalOrganizationId = resolution.organizationMap[org.key];
     // Loose 2-char prefix recall (e.g. 日本大学 vs 日本体育大学, 中央大学 vs 中央学院大学)
     // does not make an already-resolved deterministic organization contested.
-    if (!provisionalOrganizationId) contestedOrgKeys.add(org.key);
+    // Snapshot-only organization types (club/company/unmatched unknown) intentionally omit provisionalOrganizationId.
+    const normOrgName = normalizeOrganizationName(org.name);
+    const mappedOrg = provisionalOrganizationId
+      ? ctx.organizations.find(o => o.id === provisionalOrganizationId)
+      : undefined;
+    const normMappedName = mappedOrg ? normalizeOrganizationName(mappedOrg.nameJa) : "";
+    const hasExactNameCollision = ctx.organizations.some(
+      o =>
+        o.id !== provisionalOrganizationId &&
+        [o.nameJa, ...(o.aliases ?? [])].some(n => {
+          const norm = normalizeOrganizationName(n);
+          return !!norm && (norm === normOrgName || (!!normMappedName && norm === normMappedName));
+        }),
+    );
+    if ((!provisionalOrganizationId && isFormalOrganizationType(org.type)) || hasExactNameCollision) {
+      contestedOrgKeys.add(org.key);
+    }
     return {
       key: org.key,
       name: org.name,
@@ -280,10 +299,15 @@ export function buildCrossCheckInput(input: BatchInput, ctx: Context,
     for (const ref of identityRule?.evidenceRefs ?? []) citedEvidenceKeys.add(ref);
     const mappedPerson = provisionalPersonId ? personById.get(provisionalPersonId) : undefined;
     const birthConflict = !!(row.birthDate && mappedPerson?.birthDate && row.birthDate !== mappedPerson.birthDate);
+    // Clean deterministic rule matches with only loose typo/homophone weaker candidates do not need
+    // full historical results/references dumped for every unrelated candidate; exact same-name rivals still do.
+    const hasCompetingStrictName =
+      !!provisionalPersonId &&
+      candidates.some(p => p.id !== provisionalPersonId && isExactPersonDisplayNameMatch(row, p));
     const isContested =
       requestKeys.has(`person_identity:${row.key}`) ||
       warningSubjects.has(row.key) ||
-      candidates.length > 1 ||
+      hasCompetingStrictName ||
       !provisionalPersonId ||
       (!!provisionalPersonId && (personCounts.get(provisionalPersonId) ?? 0) > 1) ||
       birthConflict ||
@@ -311,7 +335,11 @@ export function buildCrossCheckInput(input: BatchInput, ctx: Context,
     const current = evidence.get(key);
     add(key, "source", { source: current?.value, providedEvidence: r.providedEvidence ?? [] });
   }
-  for (const m of ctx.memberships.filter(m => peopleIds.has(m.personId))) {
+  // Only pull memberships/history/sourceMappings for mapped batch people and truly contested
+  // focus candidates; weaker loose-typo candidates of clean rule-matched rows stay in catalog.people
+  // so candidateIds resolve, without inflating evidence and schema enums.
+  const evidencePeopleIds = new Set([...provisionalPersonIds, ...focusPeopleIds]);
+  for (const m of ctx.memberships.filter(m => evidencePeopleIds.has(m.personId))) {
     organizationIds.add(m.organizationId);
     add(`membership:${m.id}`, "membership", compactMembershipForLlm(m));
   }
@@ -320,21 +348,21 @@ export function buildCrossCheckInput(input: BatchInput, ctx: Context,
   // history while clean single-candidate deterministic rows omit redundant history bloat.
   const resultsByPerson = new Map<string, HistoricalResult[]>();
   for (const h of ctx.historicalResults ?? []) {
-    if (!peopleIds.has(h.personId)) continue;
+    if (!evidencePeopleIds.has(h.personId)) continue;
     const list = resultsByPerson.get(h.personId) ?? [];
     list.push(h);
     resultsByPerson.set(h.personId, list);
   }
   const refsByPerson = new Map<string, HistoricalReference[]>();
   for (const h of ctx.historicalReferences ?? []) {
-    if (!peopleIds.has(h.personId)) continue;
+    if (!evidencePeopleIds.has(h.personId)) continue;
     const list = refsByPerson.get(h.personId) ?? [];
     list.push(h);
     refsByPerson.set(h.personId, list);
   }
 
   let historyOmittedForUncontestedCount = 0;
-  for (const personId of peopleIds) {
+  for (const personId of evidencePeopleIds) {
     const personResults = resultsByPerson.get(personId) ?? [];
     const personRefs = refsByPerson.get(personId) ?? [];
     if (focusPeopleIds.has(personId)) {
@@ -386,12 +414,14 @@ export function buildCrossCheckInput(input: BatchInput, ctx: Context,
       historyLimitPerPerson: MAX_FOCUS_HISTORICAL_RESULTS_PER_PERSON,
       ...(historyOmittedForUncontestedCount > 0 ? { historyOmittedForUncontestedCount } : {}),
       historyMayBeTruncatedFor: includedPeopleRaw.filter(p =>
-        (resultsByPerson.get(p.id)?.length ?? 0) > MAX_FOCUS_HISTORICAL_RESULTS_PER_PERSON ||
-        (refsByPerson.get(p.id)?.length ?? 0) > (focusPeopleIds.has(p.id) ? MAX_FOCUS_HISTORICAL_REFERENCES_PER_PERSON : 10),
+        evidencePeopleIds.has(p.id) && (
+          (resultsByPerson.get(p.id)?.length ?? 0) > MAX_FOCUS_HISTORICAL_RESULTS_PER_PERSON ||
+          (refsByPerson.get(p.id)?.length ?? 0) > (focusPeopleIds.has(p.id) ? MAX_FOCUS_HISTORICAL_REFERENCES_PER_PERSON : 10)
+        ),
       ).map(p => p.id),
     },
     rows, organizations, items, validationWarnings,
     catalog: { people, organizations: catalogOrganizations, evidence: [...evidence.values()],
-      sourceMappings: ctx.sourceMappings.filter(m => (m.personId && peopleIds.has(m.personId)) || (m.organizationId && organizationIds.has(m.organizationId))) },
+      sourceMappings: ctx.sourceMappings.filter(m => (m.personId && evidencePeopleIds.has(m.personId)) || (m.organizationId && organizationIds.has(m.organizationId))) },
   };
 }

@@ -281,6 +281,17 @@ export function isLightweightTypoRecallMatch(a: string, b: string): boolean {
   return editDistanceAtMostOne(na, nb);
 }
 
+export function isExactPersonDisplayNameMatch(
+  row: { name: string },
+  person: { displayNameJa: string; aliases?: string[] },
+): boolean {
+  const target = normalizeName(row.name);
+  if (!target) return false;
+  return [person.displayNameJa, ...(person.aliases ?? [])].some(
+    (n) => normalizeName(n) === target,
+  );
+}
+
 export function isStrictPersonNameMatch(
   row: { name: string; kana?: string; roman?: string },
   person: { displayNameJa: string; displayNameKana?: string | null; aliases?: string[] },

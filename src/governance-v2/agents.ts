@@ -1,5 +1,5 @@
 import { canonicalAssociation, decideAssociation, effectiveAssociationAfterMerge } from "./registration.js";
-import { mapWithConcurrency } from "./config.js";
+import { DEFAULT_RESEARCH_CONCURRENCY, mapWithConcurrency } from "./config.js";
 // 修改履历或个人事实的规则、冲突分组与裁决门槛时，主动提醒用户评估观测页三语节点说明。
 // 未形成待发布版本时可暂缓更新图例，发布前须按实际规则 diff 再核对。
 import {
@@ -1081,7 +1081,7 @@ export function collectMembershipConflicts(state: MembershipWork): MembershipWor
   return work;
 }
 export async function researchMembershipConflicts(input: BatchInput, ctx: Context, res: Resolution,
-  state: MembershipWork, research: Researcher, concurrency = 2): Promise<MembershipWork> {
+  state: MembershipWork, research: Researcher, concurrency = DEFAULT_RESEARCH_CONCURRENCY): Promise<MembershipWork> {
   const started = Date.now(), work = structuredClone(state);
   const outcomes = await mapWithConcurrency(work.groups, concurrency, async (group) => {
     const memberships = work.memberships.filter(m => m.personId === group.personId);
@@ -1223,7 +1223,7 @@ export function finalizeMemberships(batchId: string, ctx: Context, state: Member
 
 // Compatibility entry point for membership-only callers and rule tests.
 export async function governMemberships(batchId: string, input: BatchInput, ctx: Context,
-  res: Resolution, research: Researcher, concurrency = 2): Promise<AgentResult> {
+  res: Resolution, research: Researcher, concurrency = DEFAULT_RESEARCH_CONCURRENCY): Promise<AgentResult> {
   let work = deduplicateMemberships(batchId, prepareMembershipContext(input, ctx, res));
   work = resolveMembershipRules(batchId, input, ctx, res, work);
   work = collectMembershipConflicts(inferMembershipTimeline(work, ctx));

@@ -2,7 +2,13 @@ import "dotenv/config";
 import path from "node:path";
 import { adaptRacePayload } from "./legacy-adapter.js";
 import { manifestSchema } from "./contracts.js";
-import { positiveInteger, nonNegativeInteger, nonNegative } from "./config.js";
+import {
+  DEFAULT_RESEARCH_CONCURRENCY,
+  MAX_RESEARCH_CONCURRENCY,
+  positiveInteger,
+  nonNegativeInteger,
+  nonNegative,
+} from "./config.js";
 import { readFile } from "node:fs/promises";
 import { PostgresSaver } from "@langchain/langgraph-checkpoint-postgres";
 import {
@@ -191,8 +197,8 @@ async function main() {
       );
       const researchConcurrency = positiveInteger(
         process.env.GOVERNANCE_RESEARCH_CONCURRENCY,
-        2,
-        5,
+        DEFAULT_RESEARCH_CONCURRENCY,
+        MAX_RESEARCH_CONCURRENCY,
       );
       const checkpointRetentionDays = nonNegativeInteger(
         process.env.GOVERNANCE_CHECKPOINT_RETENTION_DAYS,

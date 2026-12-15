@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createResearcher } from "../research.js";
+import { createResearcher, MAX_SCHEMA_ENUM_REFS } from "../research.js";
 import { emptyMetrics } from "../contracts.js";
 import { withBusinessResearchContext } from "../research-context.js";
 import type { GovernanceDB } from "../database.js";
@@ -757,4 +757,132 @@ test("withBusinessResearchContext includes organizationNameSnapshot and bounds h
   assert.equal("gradeAtRace" in ctx.footprints.raceResults[0], false, "null fields should be stripped");
   // Even though footprints sent to LLM were capped, merge collision check still sees all 80 rows (rr-0 and rr-40 share shared-race):
   assert.equal(outcome.stopReason, "merge_requires_resolving_overlapping_results");
+});
+
+test("crossSchemaFor and batchSchemaFor omit wire evidenceRefs enum above MAX_SCHEMA_ENUM_REFS while preserving strict allowlist validation", async () => {
+  const original = globalThis.fetch;
+  const manyEvidence = Array.from({ length: MAX_SCHEMA_ENUM_REFS + 20 }, (_, i) => ({
+    key: `result:ev-${i}`,
+    kind: "historical_result",
+    value: { id: `ev-${i}` },
+  }));
+  let calls = 0;
+  try {
+    globalThis.fetch = async (_url, init) => {
+      calls++;
+      const body = JSON.parse(String(init?.body));
+      const issueSchema = body.text.format.schema.properties.issues.items.properties;
+      assert.equal(issueSchema.evidenceRefs.items.enum, undefined, "large evidence catalog must not expand wire enum");
+      assert.equal(issueSchema.evidenceRefs.items.type, "string");
+      return new Response(
+        JSON.stringify({
+          output: [
+            {
+              type: "message",
+              content: [
+                {
+                  type: "output_text",
+                  text: JSON.stringify({
+                    issues: [
+                      {
+                        issueKey: "i1",
+                        issueType: "mapping_conflict",
+                        organizationKey: "o1",
+                        personKeys: ["r1"],
+                        evidenceRefs: [calls === 1 ? "result:invented" : "result:ev-5"],
+                        reason: "实质冲突",
+                        suggestedAction: "unresolved",
+                      },
+                    ],
+                  }),
+                },
+              ],
+            },
+          ],
+        }),
+      );
+    };
+    const metrics = emptyMetrics();
+    const res = await createResearcher({ apiKey: "test", model: "mock", timeoutMs: 1000 })(
+      {
+        kind: "normalization_cross_check",
+        subjectRef: "big-race",
+        question: "交叉核查",
+        allowedIds: [],
+        allowNetwork: false,
+        context: {
+          rows: [{ key: "r1", organizationKey: "o1" }],
+          organizations: [{ key: "o1" }],
+          catalog: { evidence: manyEvidence },
+        },
+      },
+      metrics,
+    );
+    assert.equal(calls, 2, "invalid evidenceRef must still fail post-parse Zod check and retry");
+    assert.equal(res.crossAnswer?.issues[0].evidenceRefs[0], "result:ev-5");
+
+    calls = 0;
+    globalThis.fetch = async (_url, init) => {
+      calls++;
+      const body = JSON.parse(String(init?.body));
+      const itemSchema = body.text.format.schema.properties.items.items.properties;
+      assert.equal(itemSchema.evidenceRefs.items.enum, undefined, "large batch evidence catalog must not expand wire enum");
+      return new Response(
+        JSON.stringify({
+          output: [
+            {
+              type: "message",
+              content: [
+                {
+                  type: "output_text",
+                  text: JSON.stringify({
+                    items: [
+                      {
+                        itemKey: "person_identity:r1",
+                        verdict: "unresolved",
+                        targetId: null,
+                        evidenceRefs: [calls === 1 ? "result:fabricated" : "result:ev-2"],
+                        reason: "待复核",
+                        personAssessments: [
+                          {
+                            candidateId: "p1",
+                            nameRelation: "exact",
+                            samePersonPlausibility: "high",
+                            reason: "同名",
+                          },
+                        ],
+                      },
+                    ],
+                  }),
+                },
+              ],
+            },
+          ],
+        }),
+      );
+    };
+    const batchRes = await createResearcher({ apiKey: "test", model: "mock", timeoutMs: 1000 })(
+      {
+        kind: "normalization_light",
+        subjectRef: "person",
+        question: "轻量分流",
+        allowedIds: [],
+        allowNetwork: false,
+        context: {
+          items: [
+            {
+              itemKey: "person_identity:r1",
+              allowedIds: ["p1"],
+              evidence: manyEvidence,
+            },
+          ],
+        },
+      },
+      emptyMetrics(),
+    );
+    assert.equal(calls, 2);
+    assert.equal(batchRes.batchAnswer?.items[0].evidenceRefs[0], "result:ev-2");
+  } finally {
+    globalThis.fetch = original;
+  }
 });

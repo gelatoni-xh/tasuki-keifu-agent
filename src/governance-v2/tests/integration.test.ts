@@ -743,7 +743,8 @@ test("model journal survives a crash before lightweight checkpoint commit withou
   await db.retry(id);
   const report = await new EventRunner(db, store, saver, { writeEnabled: false, researcher: research }).run(id);
   assert.equal(lightweightCalls, 1);
-  assert.equal(report?.observability?.llmCalls, 3);
+  // 1 journaled person_light_batch + 1 normalization_deep_research (clean-org unresolved-only batch skips cross-check).
+  assert.equal(report?.observability?.llmCalls, 2);
   assert.equal(report?.observability?.estimatedCostUsd, null);
   assert.equal(report?.importedRows, 0);
 });
