@@ -19,9 +19,9 @@ export const fingerprint = (value: unknown) =>
 export const stableId = (...parts: string[]) =>
   `gov_${fingerprint(parts).slice(0, 28)}`;
 export const KANJI_VARIANT_FROM =
-  "髙﨑邊邉齋斎廣澤櫻濱濵嶋嶌眞國學實壽榮關龍條澁塚𠮷德惠萬圓會彌藏鐵藝體黑增寬橫步瀨瀧";
+  "髙﨑邊邉齋斎廣澤櫻濱濵嶋嶌眞國學實壽榮關龍條澁塚𠮷德惠萬圓會彌藏鐵藝體黑增寬橫步瀨瀧鷗";
 export const KANJI_VARIANT_TO =
-  "高崎辺辺斉斉広沢桜浜浜島島真国学実寿栄関竜条渋塚吉徳恵万円会弥蔵鉄芸体黒増寛横歩瀬滝";
+  "高崎辺辺斉斉広沢桜浜浜島島真国学実寿栄関竜条渋塚吉徳恵万円会弥蔵鉄芸体黒増寛横歩瀬滝鴎";
 const kanjiVariantMap = new Map(
   [...KANJI_VARIANT_FROM].map((ch, i) => [ch, [...KANJI_VARIANT_TO][i]]),
 );
@@ -39,16 +39,103 @@ export function normalizePersonDisplayNameJa(value: string) {
     ? normalized.replace(/ /g, "")
     : normalized;
 }
+const PREFECTURE_PREFIX_RE =
+  /^(北海道|青森|岩手|宮城|秋田|山形|福島|茨城|栃木|群馬|埼玉|千葉|東京|神奈川|新潟|富山|石川|福井|山梨|長野|岐阜|静岡|愛知|三重|滋賀|京都|大阪|兵庫|奈良|和歌山|鳥取|島根|岡山|広島|山口|徳島|香川|愛媛|高知|福岡|佐賀|長崎|熊本|大分|宮崎|鹿児島|沖縄)[・\s]+/u;
+
 export const normalizeOrganizationName = (s: string) =>
-  normalizeName(s)
-    .replace(/高等学校$/u, "高校")
+  normalizeSearchName(s)
+    .replace(/高等学校$/u, "高")
+    .replace(/高校$/u, "高")
     .replace(/大学$/u, "大")
     .replace(/付属/gu, "附属");
 
 /**
+ * Strip prefecture prefixes (e.g. 埼玉・東農大三高 -> 東農大三高) and 私立 prefix
+ * for recall only. Never strips 市立/県立/府立/都立 so distinct public schools
+ * like 市立浦和 and 県立浦和 are never conflated.
+ */
+export function stripOrganizationPrefixForRecall(raw: string): string {
+  return raw
+    .normalize("NFKC")
+    .trim()
+    .replace(PREFECTURE_PREFIX_RE, "")
+    .replace(/^私立/u, "")
+    .trim();
+}
+
+export function inferOrganizationTypeFromName(
+  raw: string,
+): "high_school" | "junior_high_school" | "university" | undefined {
+  const norm = normalizeSearchName(raw);
+  if (!norm) return undefined;
+  if (/(高等学校|高校|高専|高)$/u.test(norm)) return "high_school";
+  if (/(中学校|中学)$/u.test(norm) && !/(大学|高校)/u.test(norm)) return "junior_high_school";
+  if (
+    /(大学院|大学)$/u.test(norm) &&
+    !/(高校|高等学校|高$|高専|付属|附属|中等|グループ|病院|医療)/u.test(norm)
+  ) {
+    return "university";
+  }
+  return undefined;
+}
+
+export function isOrganizationNameCompatibleWithType(
+  rawName: string,
+  organizationType: string | undefined,
+): boolean {
+  if (!organizationType || organizationType === "unknown") return true;
+  const inferred = inferOrganizationTypeFromName(rawName);
+  if (inferred) {
+    if (inferred === "high_school") return organizationType === "high_school";
+    if (inferred === "junior_high_school") return organizationType === "junior_high_school";
+    if (inferred === "university") {
+      return organizationType === "university" || organizationType === "student_union_select";
+    }
+  }
+  // Prevent short university abbreviations like 駒大 / 創大 from being attached as aliases to high schools.
+  const norm = normalizeSearchName(rawName);
+  if (
+    organizationType === "high_school" &&
+    /大$/u.test(norm) &&
+    !/(日大|農大|附大|高)$/u.test(norm) &&
+    [...norm].length <= 4
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function expectedOrganizationTypesForCompetition(
+  competitionSlug?: string,
+  competitionNameJa?: string,
+  raceSlug?: string,
+): Array<"university" | "student_union_select" | "high_school" | "corporate_team"> | undefined {
+  const slug = `${competitionSlug ?? ""} ${raceSlug ?? ""}`.toLowerCase();
+  const name = competitionNameJa ?? "";
+  if (
+    /(hakone|izumo|all-japan-university|student-half|japan-intercollegiate|kanto-intercollegiate)/.test(slug) ||
+    /(箱根|出雲全日本大学|全日本大学駅伝|日本学生ハーフ|学生陸上競技対校)/.test(name)
+  ) {
+    return ["university", "student_union_select"];
+  }
+  if (/(march-taiko|japanese-student-individual)/.test(slug) || /(MARCH対抗戦|日本学生陸上競技個人)/.test(name)) {
+    return ["university", "student_union_select", "corporate_team"];
+  }
+  if (/(national-high-school-ekiden|national-high-school-inter-high)/.test(slug) || /全国高等学校/.test(name)) {
+    return ["high_school"];
+  }
+  if (/(new-year-ekiden|east-japan-corporate-ekiden|jita-championships)/.test(slug) || /(全日本実業団|東日本実業団)/.test(name)) {
+    return ["corporate_team"];
+  }
+  return undefined;
+}
+
+/**
  * Recall-only matcher for Japanese school abbreviations such as
- * 明大 -> 明治大学, 立大 -> 立教大学, 拓大 -> 拓殖大学, 東国大 -> 東京国際大学,
- * 市船橋 -> 市立船橋高校. Never loosens deterministic auto-matching.
+ * 明大 -> 明治大学, 創大 -> 創価大学, 駒大高 -> 駒澤大学高校,
+ * 白鷗大足利 -> 白鴎大学足利高校, 埼玉・東農大三高 -> 東京農業大学第三高,
+ * 私立愛知 -> 愛知高校, 市立橘高 -> 川崎橘高校.
+ * Never loosens deterministic auto-matching, and blocks 市立 vs 県立 cross-matching.
  */
 export function isOrganizationAbbreviationRecallMatch(
   inputName: string,
@@ -56,9 +143,35 @@ export function isOrganizationAbbreviationRecallMatch(
   organizationType?: string,
 ): boolean {
   if (!["university", "high_school"].includes(organizationType ?? "")) return false;
-  const needle = normalizeOrganizationName(inputName);
-  const haystack = normalizeOrganizationName(candidateName);
-  if (needle.length < 2 || haystack.length <= needle.length) return false;
+  const rawInput = inputName.normalize("NFKC").trim();
+  const rawCand = candidateName.normalize("NFKC").trim();
+  const inputAdmin = rawInput.match(/^(市立|県立|府立|都立)/u)?.[1];
+  const candAdmin = rawCand.match(/^(市立|県立|府立|都立)/u)?.[1];
+  if (inputAdmin && candAdmin && inputAdmin !== candAdmin) return false;
+
+  const strippedInput = stripOrganizationPrefixForRecall(rawInput);
+  const strippedCand = stripOrganizationPrefixForRecall(rawCand);
+  const needle = normalizeOrganizationName(strippedInput);
+  const haystack = normalizeOrganizationName(strippedCand);
+  if (needle.length < 2) return false;
+  if (needle === haystack && normalizeOrganizationName(rawInput) !== normalizeOrganizationName(rawCand)) {
+    return true;
+  }
+  // Handle 私立愛知 -> 愛知高 (suffixless core) or 市立橘高 -> 川崎橘高 (city-prefix vs 市立).
+  const coreNeedle = needle.replace(/^市立/u, "").replace(/高$/u, "");
+  const coreHaystack = haystack.replace(/^市立/u, "").replace(/高$/u, "");
+  if (
+    organizationType === "high_school" &&
+    coreNeedle.length >= 1 &&
+    coreHaystack.length >= 2 &&
+    ((needle.startsWith("市立") && haystack.endsWith(`${coreNeedle}高`)) ||
+      (haystack.startsWith("市立") && needle.endsWith(`${coreHaystack}高`)) ||
+      (rawInput.startsWith("私立") && coreNeedle.length >= 2 && coreNeedle === coreHaystack) ||
+      (rawCand.startsWith("私立") && coreHaystack.length >= 2 && coreNeedle === coreHaystack))
+  ) {
+    return true;
+  }
+  if (haystack.length <= needle.length) return false;
   const nChars = [...needle];
   const hChars = [...haystack];
   if (nChars[0] !== hChars[0]) return false;
@@ -76,11 +189,13 @@ export function organizationAbbreviationLikePattern(
   organizationType?: string,
 ): string | undefined {
   if (!["university", "high_school"].includes(organizationType ?? "")) return undefined;
-  const needle = normalizeOrganizationName(inputName);
+  const stripped = stripOrganizationPrefixForRecall(inputName);
+  const needle = normalizeOrganizationName(stripped).replace(/^市立/u, "");
   const chars = [...needle];
   if (chars.length < 2) return undefined;
   const escaped = chars.map((ch) => ch.replace(/[\\%_]/g, "\\$&"));
-  return `${escaped.join("%")}%`;
+  const prefix = stripped.startsWith("市立") ? "%" : "";
+  return `${prefix}${escaped.join("%")}%`;
 }
 
 // Only organizations with a stable school or corporate-team identity can
@@ -503,6 +618,7 @@ export type MembershipDedupLike = {
   id: string;
   personId: string;
   organizationId: string;
+  organizationType?: string | null;
   type: string;
   role?: string | null;
   faculty?: string | null;
@@ -552,17 +668,50 @@ export function isMembershipDatelessShell(m: MembershipDedupLike): boolean {
     normalizeEndState(m.endState) === "unknown"
   );
 }
+const SCHOOL_ORG_TYPES = new Set(["junior_high_school", "high_school", "university"]);
+export function isSchoolAttendanceDuplicateType(
+  organizationType: string | null | undefined,
+  membershipType: string,
+): boolean {
+  return (
+    (!organizationType || SCHOOL_ORG_TYPES.has(organizationType)) &&
+    (membershipType === "enrolled" || membershipType === "origin")
+  );
+}
 export function membershipStructuralKey(m: MembershipDedupLike): string {
+  const bucketType =
+    m.organizationType &&
+    SCHOOL_ORG_TYPES.has(m.organizationType) &&
+    (m.type === "enrolled" || m.type === "origin")
+      ? "school_attendance"
+      : m.type;
   return fingerprint([
     m.personId,
     m.organizationId,
-    m.type,
+    bucketType,
     m.role ?? "athlete",
     m.faculty ?? null,
     m.department ?? null,
     m.cohort ?? null,
     m.exclusivityGroup ?? null,
   ]);
+}
+function closedYearBounds(m: MembershipDedupLike): [number, number] | null {
+  const sd = normMembershipDate(m.startDate);
+  const ed = normMembershipDate(m.endDate);
+  const start = m.startYear ?? (sd ? Number(sd.slice(0, 4)) : null);
+  const end = m.endYear ?? (ed ? Number(ed.slice(0, 4)) : null);
+  if (start == null || end == null || !Number.isFinite(start) || !Number.isFinite(end)) return null;
+  return [start, end];
+}
+export function membershipClosedWindowsOverlap(
+  a: MembershipDedupLike,
+  b: MembershipDedupLike,
+): boolean {
+  const ba = closedYearBounds(a);
+  const bb = closedYearBounds(b);
+  if (!ba || !bb) return false;
+  return ba[0] <= bb[1] && bb[0] <= ba[1];
 }
 export function membershipDateWindowKey(m: MembershipDedupLike): string {
   return fingerprint([
@@ -591,10 +740,14 @@ export function canFoldMembershipDuplicate(
   if (hasConflictingEndState(retained, duplicate)) return false;
   if (hasConflictingNotes(retained, duplicate)) return false;
   if (membershipDateWindowKey(retained) === membershipDateWindowKey(duplicate)) return true;
+  if (membershipClosedWindowsOverlap(retained, duplicate)) return true;
   // A single dated membership may safely subsume a completely dateless legacy shell.
   return !isMembershipDatelessShell(retained) && isMembershipDatelessShell(duplicate);
 }
 function membershipQualityCompare(a: MembershipDedupLike, b: MembershipDedupLike): number {
+  const aTypeRank = a.type === "enrolled" ? 0 : a.type === "affiliated" ? 1 : a.type === "origin" ? 2 : 3;
+  const bTypeRank = b.type === "enrolled" ? 0 : b.type === "affiliated" ? 1 : b.type === "origin" ? 2 : 3;
+  if (aTypeRank !== bTypeRank) return aTypeRank - bTypeRank;
   const aDated = Number(!isMembershipDatelessShell(a));
   const bDated = Number(!isMembershipDatelessShell(b));
   if (bDated !== aDated) return bDated - aDated;
