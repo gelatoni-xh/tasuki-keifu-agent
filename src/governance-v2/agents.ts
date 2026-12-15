@@ -516,6 +516,35 @@ export async function normalizePeople(
         return undefined;
       const births = new Set(candidates.map(p => p.birthDate).filter(Boolean));
       if (births.size > 1) return undefined;
+      // Different universities or high schools require adjudication even when dates are missing.
+      for (const stageType of ["university", "high_school"] as const) {
+        const stageOrgs = new Set(
+          candidates.flatMap((p) =>
+            memberships
+              .get(p.id)!
+              .filter((m) => m.organizationType === stageType)
+              .map((m) => m.organizationId),
+          ),
+        );
+        if (stageOrgs.size > 1) return undefined;
+      }
+      // Two profiles with results in the same race cannot be auto-merged.
+      const raceIdsByPerson = new Map(
+        candidates.map((p) => [
+          p.id,
+          new Set((ctx.historicalResults ?? []).filter((h) => h.personId === p.id).map((h) => h.raceId)),
+        ]),
+      );
+      const hasOverlappingRace = candidates.some((a, index) =>
+        candidates.slice(index + 1).some((b) => {
+          const aRaces = raceIdsByPerson.get(a.id)!;
+          for (const raceId of raceIdsByPerson.get(b.id)!) {
+            if (aRaces.has(raceId)) return true;
+          }
+          return false;
+        }),
+      );
+      if (hasOverlappingRace) return undefined;
       const hasConflict = candidates.some((a, index) =>
         candidates.slice(index + 1).some((b) =>
           memberships.get(a.id)!.some((ma) => memberships.get(b.id)!.some((mb) => membershipConflict(ma, { ...mb, personId: ma.personId }))),
