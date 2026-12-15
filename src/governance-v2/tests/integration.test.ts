@@ -586,6 +586,45 @@ test("evidence-backed person merge moves associations and compares PB across bot
   );
 });
 
+test("evidence-backed person merge with newer duplicate association skips older incoming row association without StalePlanError", async () => {
+  await pool.query(`INSERT INTO public."Person" (id,slug,"displayNameJa","updatedAt") VALUES('p2','second-athlete','試験太郎',now());
+    INSERT INTO public."Membership" (id,"personId","organizationId",type,"updatedAt") VALUES('mu1','p','u','enrolled',now()),('mu2','p2','u','enrolled',now());
+    DELETE FROM public."SourceReference";
+    UPDATE public."Race" SET "startsAt"='2022-06-09T08:30:00Z' WHERE id='r1';
+    UPDATE public."Person" SET "registeredPrefecture"='宮城' WHERE id='p';
+    UPDATE public."Person" SET "registeredPrefecture"='愛知' WHERE id='p2';
+    INSERT INTO public."SourceReference"(id,"sourceId","sourceEntityType","sourceEntityKey","personId",metadata,"updatedAt") VALUES
+      ('assoc-a','s','person_fact','association-a','p','{"registeredAssociation":{"value":"宮城","asOf":"2021-06-24"}}',now()),
+      ('assoc-b','s','person_fact','association-b','p2','{"registeredAssociation":{"value":"愛知","asOf":"2025-05-24"}}',now());`);
+  const input = manifestSchema.parse(manifest("merge-older-row-assoc"));
+  input.batches = input.batches.slice(0, 1);
+  input.batches[0].rows[0].registeredPrefecture = "宮城";
+  const id = await db.submit(input, store);
+  const report = await new EventRunner(db, store, saver, {
+    writeEnabled: true,
+    researcher: stagedFixture(async (request) =>
+      request.kind === "person_identity"
+        ? {
+            answer: {
+              verdict: "merge",
+              targetId: "p",
+              duplicateIds: ["p2"],
+              reason: "官方资料确认同一人",
+              evidence: [{ url: "https://example.org/official", quote: "同人" }],
+              corrections: [],
+              split: null,
+            },
+            evidence: [{ url: "https://example.org/official" }],
+          }
+        : { stopReason: "no_more_sources", evidence: [] }),
+  }).run(id);
+  assert.equal(report?.status, "completed");
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM public.\"Person\" WHERE id='p2'")).rows[0].n, 0);
+  assert.equal((await pool.query("SELECT \"registeredPrefecture\" FROM public.\"Person\" WHERE id='p'")).rows[0].registeredPrefecture, "愛知");
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM governance.\"BatchAttempt\"")).rows[0].n, 1);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM public.\"RaceResult\" WHERE \"personId\"='p'")).rows[0].n, 1);
+});
+
 test("a mixed-person split moves only evidence-selected associations and imports the new row", async () => {
   await pool.query(`INSERT INTO public."RaceResult" (id,"personId","raceId","organizationId",mark,"sourceId","updatedAt") VALUES('old-result','p','r2','h','31:00','s',now());
     UPDATE public."Person" SET "birthDate"='1990-01-01' WHERE id='p';`);

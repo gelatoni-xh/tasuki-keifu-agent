@@ -21,9 +21,62 @@ export function japanRaceDate(value: Date | string | null | undefined): string |
   return new Date(date.getTime() + 9 * 3600_000).toISOString().slice(0, 10);
 }
 export type AssociationEvidence = { value: string; asOf: string; sourceId?: string };
+export type AssociationProfile = {
+  id: string;
+  registeredPrefecture?: string | null;
+  registeredAssociationEvidence?: AssociationEvidence[];
+};
 export function associationAsOf(value: string, evidence: AssociationEvidence[] = []): string | undefined {
   return evidence.filter(e => canonicalAssociation(e.value) === canonicalAssociation(value) && validAssociationDate(e.asOf))
     .map(e => e.asOf).sort().at(-1);
+}
+/**
+ * 推导同批次 `merge_person` 执行后（对应 `writer.ts:mergeEntities` 的日期取新与 `COALESCE` 补空）
+ * canonical 人物上的有效 `registeredPrefecture`，避免计划阶段基于合并前旧值发出被写入事务拒绝的 `person_fact`。
+ */
+export function effectiveAssociationAfterMerge(
+  people: AssociationProfile[],
+  canonicalId: string,
+): { value?: string; conflictReason?: string } {
+  const canonical = people.find((p) => p.id === canonicalId);
+  const ordered = canonical
+    ? [canonical, ...people.filter((p) => p.id !== canonicalId)]
+    : people;
+  let current = ordered[0]?.registeredPrefecture ?? undefined;
+  let currentEvidence: AssociationEvidence[] = [
+    ...(ordered[0]?.registeredAssociationEvidence ?? []),
+  ];
+  for (const dup of ordered.slice(1)) {
+    const b = dup.registeredPrefecture ?? undefined;
+    const dupEvidence = dup.registeredAssociationEvidence ?? [];
+    if (b) {
+      if (!current) {
+        current = b;
+      } else {
+        const ca = canonicalAssociation(current);
+        const cb = canonicalAssociation(b);
+        if (!ca || !cb) {
+          return {
+            value: current,
+            conflictReason: "合并目标存在不在支持列表中的登录陆协标签。",
+          };
+        }
+        if (ca !== cb) {
+          const ad = associationAsOf(current, currentEvidence);
+          const bd = associationAsOf(b, dupEvidence);
+          if (!ad || !bd || ad === bd) {
+            return {
+              value: current,
+              conflictReason: "合并目标存在缺少资料日期或同日冲突的登录陆协。",
+            };
+          }
+          if (bd > ad) current = cb;
+        }
+      }
+    }
+    currentEvidence = [...currentEvidence, ...dupEvidence];
+  }
+  return { value: current };
 }
 export function decideAssociation(old: string | null | undefined, value: string, asOf: string | undefined,
   evidence: AssociationEvidence[], reliability: number): { action: "write" | "keep" | "unresolved"; reason: string } {
