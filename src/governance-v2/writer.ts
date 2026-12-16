@@ -789,6 +789,9 @@ async function merge(
   const deduplicatedMemberships = options.deduplicateMemberships
     ? await deduplicateEntityMemberships(c, column, op.canonicalId)
     : [];
+  const deduplicatedPersonalBests = person
+    ? await deduplicatePersonPersonalBests(c, op.canonicalId)
+    : 0;
   await c.query(`DELETE FROM public."${table}" WHERE id=$1`, [op.duplicateId]);
   await c.query(
     `UPDATE public."${table}" SET "updatedAt"=clock_timestamp() WHERE id=$1`,
@@ -799,7 +802,32 @@ async function merge(
     duplicate,
     movedCounts,
     deduplicatedMemberships: deduplicatedMemberships.length,
+    deduplicatedPersonalBests,
   };
+}
+async function deduplicatePersonPersonalBests(
+  c: PoolClient,
+  personId: string,
+) {
+  const res = await c.query(
+    `WITH ranked AS (
+       SELECT id,
+              row_number() OVER (
+                PARTITION BY "personId", discipline
+                ORDER BY "markMillis" ASC NULLS LAST,
+                         ("achievedOn" IS NOT NULL) DESC,
+                         ("competitionName" IS NOT NULL) DESC,
+                         "createdAt" ASC,
+                         id ASC
+              ) AS rn
+       FROM public."PersonalBest"
+       WHERE "personId"=$1
+     )
+     DELETE FROM public."PersonalBest"
+     WHERE id IN (SELECT id FROM ranked WHERE rn > 1)`,
+    [personId],
+  );
+  return res.rowCount ?? 0;
 }
 async function split(
   c: PoolClient,
