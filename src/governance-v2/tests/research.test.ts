@@ -989,3 +989,73 @@ test("journalResearch does not cache transient research failures and re-executes
   assert.equal(fourth.answer?.verdict, "match");
   assert.equal(calls, 3, "legacy cached transient failure must be bypassed and re-executed");
 });
+
+test("createResearcher falls back to fallbackApiKey after primary exhausts retries on 502", async () => {
+  const original = globalThis.fetch;
+  const authHeaders: string[] = [];
+  globalThis.fetch = async (_url, init) => {
+    const headers = init?.headers as Record<string, string>;
+    authHeaders.push(headers.Authorization);
+    if (headers.Authorization === "Bearer primary-cheap-key") {
+      return new Response("bad gateway", { status: 502 });
+    }
+    return new Response(JSON.stringify({
+      output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify({ ...answer, verdict: "unresolved", evidence: [] }) }] }],
+      usage: { input_tokens: 12, output_tokens: 4 },
+    }));
+  };
+  try {
+    const researcher = createResearcher({
+      apiKey: "primary-cheap-key",
+      fallbackApiKey: "fallback-pro-key",
+      model: "gpt-6.2-sol",
+      timeoutMs: 1000,
+      sleep: async () => {},
+    });
+    const out = await researcher({ ...request, allowNetwork: false }, emptyMetrics());
+    assert.equal(out.stopReason, undefined);
+    assert.equal(out.answer?.verdict, "unresolved");
+    assert.deepEqual(authHeaders, [
+      "Bearer primary-cheap-key",
+      "Bearer primary-cheap-key",
+      "Bearer primary-cheap-key",
+      "Bearer fallback-pro-key",
+    ]);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("createResearcher falls back immediately on primary 402/403 without burning retries", async () => {
+  const original = globalThis.fetch;
+  const authHeaders: string[] = [];
+  globalThis.fetch = async (_url, init) => {
+    const headers = init?.headers as Record<string, string>;
+    authHeaders.push(headers.Authorization);
+    if (headers.Authorization === "Bearer primary-cheap-key") {
+      return new Response("insufficient quota", { status: 402 });
+    }
+    return new Response(JSON.stringify({
+      output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify({ ...answer, verdict: "unresolved", evidence: [] }) }] }],
+      usage: { input_tokens: 10, output_tokens: 3 },
+    }));
+  };
+  try {
+    const researcher = createResearcher({
+      apiKey: "primary-cheap-key",
+      fallbackApiKey: "fallback-pro-key",
+      model: "gpt-6.2-sol",
+      timeoutMs: 1000,
+      sleep: async () => {},
+    });
+    const out = await researcher({ ...request, allowNetwork: false }, emptyMetrics());
+    assert.equal(out.stopReason, undefined);
+    assert.equal(out.answer?.verdict, "unresolved");
+    assert.deepEqual(authHeaders, [
+      "Bearer primary-cheap-key",
+      "Bearer fallback-pro-key",
+    ]);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
