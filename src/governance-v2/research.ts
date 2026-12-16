@@ -192,6 +192,9 @@ export type ResearchConfig = {
   apiKey?: string;
   baseUrl?: string;
   model?: string;
+  fallbackApiKey?: string;
+  fallbackBaseUrl?: string;
+  fallbackModel?: string;
   timeoutMs: number;
   /** @deprecated Logical request budgets are intentionally unlimited. */
   maxRequests?: number;
@@ -359,12 +362,25 @@ async function readResearchResponse(response: Response, secrets: string[], obser
     reader.releaseLock();
   }
 }
+type ResearchRoute = {
+  label: "primary" | "fallback";
+  apiKey?: string;
+  baseUrl?: string;
+  model?: string;
+};
+
 export function createResearcher(config: ResearchConfig): Researcher {
   // 规则层决定何时研究；不再用批次级逻辑请求预算截断 unresolved。
-  const once = async (request: ResearchRequest, metrics: Metrics, attemptNo: number, retryReason?: string): Promise<ResearchOutcome> => {
+  const once = async (
+    request: ResearchRequest,
+    metrics: Metrics,
+    attemptNo: number,
+    route: ResearchRoute,
+    retryReason?: string,
+  ): Promise<ResearchOutcome> => {
     if (JSON.stringify(request).length > (request.kind.startsWith("normalization_") || request.kind === "organization_adjudication" ? 512000 : 24000))
       return stop("research_scope_too_large", metrics);
-    if (!config.apiKey || !config.model)
+    if (!route.apiKey || !route.model)
       return stop("research_not_configured", metrics);
     const started = Date.now(),
       beforeStops = metrics.stoppedReasons.length,
@@ -380,9 +396,9 @@ export function createResearcher(config: ResearchConfig): Researcher {
     let outputTextLength = 0;
     let refusalCount = 0;
     let diagnostic: Diagnostic;
-    const secrets = [config.apiKey];
+    const secrets = [config.apiKey, config.fallbackApiKey].filter((s): s is string => Boolean(s));
     const clientRequestId = randomUUID();
-    const endpoint = `${(config.baseUrl ?? "https://api.openai.com/v1").replace(/\/$/, "")}/responses`;
+    const endpoint = `${(route.baseUrl ?? "https://api.openai.com/v1").replace(/\/$/, "")}/responses`;
     let requestBytes: number | undefined, requestFingerprint: string | undefined, httpStatus: number | undefined, headersReceivedMs: number | undefined;
     const stage = diagnosticText(request.subjectRef, secrets, 200);
     const itemCount = (request.context as { items?: unknown[] } | null)?.items?.length ?? 1;
@@ -399,7 +415,7 @@ export function createResearcher(config: ResearchConfig): Researcher {
       : request.kind === "normalization_light" || request.kind === "organization_adjudication" ? batchSchemaFor(request.context) : request.kind === "membership_conflict" ? membershipResearchAnswerSchema : researchAnswerSchema;
     try {
       const body = JSON.stringify({
-        model: config.model,
+        model: route.model,
         store: false,
         stream: true,
         ...(request.allowNetwork === false
@@ -424,13 +440,13 @@ export function createResearcher(config: ResearchConfig): Researcher {
       });
       requestBytes = Buffer.byteLength(body, "utf8");
       requestFingerprint = createHash("sha256").update(body).digest("hex");
-      console.info(JSON.stringify({ event: "governance_research_request", clientRequestId, model: config.model,
+      console.info(JSON.stringify({ event: "governance_research_request", clientRequestId, route: route.label, model: route.model,
         category: request.kind, attemptNo, startedAt: new Date(started).toISOString(),
         endpoint: diagnosticText(endpoint, secrets, 300), stage, itemCount, networkEnabled: request.allowNetwork !== false,
         requestBytes, requestFingerprint, timeoutMs: config.timeoutMs }));
       const response = await fetch(endpoint, {
         method: "POST", signal: AbortSignal.timeout(config.timeoutMs),
-        headers: { Authorization: `Bearer ${config.apiKey}`, "Content-Type": "application/json", "X-Client-Request-Id": clientRequestId },
+        headers: { Authorization: `Bearer ${route.apiKey}`, "Content-Type": "application/json", "X-Client-Request-Id": clientRequestId },
         body,
       });
       responseHeaders = diagnosticHeaders(response.headers, secrets);
@@ -571,7 +587,7 @@ export function createResearcher(config: ResearchConfig): Researcher {
           + ((observedUsage.output_tokens ?? 0) / 1_000_000) * (config.outputCostPerMillionUsd ?? 0);
       }
       const call = {
-        model: config.model,
+        model: route.model,
         clientRequestId, startedAt: new Date(started).toISOString(), endpoint: diagnosticText(endpoint, secrets, 300),
         requestBytes, requestFingerprint, stage, itemCount, networkEnabled: request.allowNetwork !== false,
         timeoutMs: config.timeoutMs, httpStatus, headersReceivedMs, responseHeaders,
@@ -596,12 +612,37 @@ export function createResearcher(config: ResearchConfig): Researcher {
     }
   };
   const sleep = config.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
-  return async (request, metrics) => {
+  const primaryRoute: ResearchRoute = {
+    label: "primary",
+    apiKey: config.apiKey,
+    baseUrl: config.baseUrl,
+    model: config.model,
+  };
+  const resolvedFallbackBaseUrl = config.fallbackBaseUrl ?? config.baseUrl;
+  const resolvedFallbackModel = config.fallbackModel ?? config.model;
+  const fallbackRoute: ResearchRoute | undefined =
+    config.fallbackApiKey &&
+    (config.fallbackApiKey !== config.apiKey ||
+      resolvedFallbackBaseUrl !== config.baseUrl ||
+      resolvedFallbackModel !== config.model)
+      ? {
+          label: "fallback",
+          apiKey: config.fallbackApiKey,
+          baseUrl: resolvedFallbackBaseUrl,
+          model: resolvedFallbackModel,
+        }
+      : undefined;
+
+  const runRoute = async (
+    request: ResearchRequest,
+    metrics: Metrics,
+    route: ResearchRoute,
+  ): Promise<ResearchOutcome> => {
     let retryReason: string | undefined;
     let nextDelayMs = 0;
     for (let attemptNo = 1; attemptNo <= MAX_RESEARCH_ATTEMPTS; attemptNo++) {
       if (attemptNo > 1 && nextDelayMs > 0) await sleep(nextDelayMs);
-      const outcome = await once(request, metrics, attemptNo, retryReason);
+      const outcome = await once(request, metrics, attemptNo, route, retryReason);
       const call = metrics.researchCalls?.at(-1);
       const reason = outcome.stopReason;
       const retryable = reason === "research_timeout" ||
@@ -613,13 +654,29 @@ export function createResearcher(config: ResearchConfig): Researcher {
       if (!retryable) return outcome;
       if (attemptNo === MAX_RESEARCH_ATTEMPTS) {
         if (call) call.retryExhausted = true;
-        console.info(JSON.stringify({ event: "governance_research_retry_exhausted", category: request.kind, attempts: attemptNo, stopReason: reason }));
+        console.info(JSON.stringify({ event: "governance_research_retry_exhausted", route: route.label, category: request.kind, attempts: attemptNo, stopReason: reason }));
         return { ...outcome, retryExhausted: true };
       }
       nextDelayMs = computeResearchRetryDelayMs(attemptNo + 1, reason, call);
       retryReason = call?.diagnostic ? `${call.diagnostic.code}: ${JSON.stringify(call.diagnostic.issues ?? [])}` : reason;
     }
     throw new Error("Unreachable research retry state");
+  };
+
+  return async (request, metrics) => {
+    const primaryOutcome = await runRoute(request, metrics, primaryRoute);
+    if (!fallbackRoute || !primaryOutcome.stopReason) return primaryOutcome;
+    const shouldFallback =
+      Boolean(primaryOutcome.retryExhausted) ||
+      /^research_http_(401|402|403)$/.test(primaryOutcome.stopReason);
+    if (!shouldFallback) return primaryOutcome;
+    console.info(JSON.stringify({
+      event: "governance_research_fallback_triggered",
+      category: request.kind,
+      primaryStopReason: primaryOutcome.stopReason,
+      fallbackModel: fallbackRoute.model,
+    }));
+    return runRoute(request, metrics, fallbackRoute);
   };
 }
 

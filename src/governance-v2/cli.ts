@@ -225,6 +225,9 @@ async function main() {
           checkpointCleanupIntervalMs,
           logicalRequestBudget: "unlimited",
           maxResearchAttempts: 3,
+          researchModel: process.env.GOVERNANCE_RESEARCH_MODEL ?? null,
+          fallbackConfigured: Boolean(process.env.OPENAI_FALLBACK_API_KEY),
+          fallbackModel: process.env.GOVERNANCE_RESEARCH_FALLBACK_MODEL ?? process.env.GOVERNANCE_RESEARCH_MODEL ?? null,
         }));
       const inputCostPerMillionUsd = nonNegative(process.env.GOVERNANCE_INPUT_COST_PER_MILLION_USD);
       const outputCostPerMillionUsd = nonNegative(process.env.GOVERNANCE_OUTPUT_COST_PER_MILLION_USD);
@@ -236,6 +239,9 @@ async function main() {
           apiKey: process.env.OPENAI_API_KEY,
           baseUrl: process.env.OPENAI_BASE_URL,
           model: process.env.GOVERNANCE_RESEARCH_MODEL,
+          fallbackApiKey: process.env.OPENAI_FALLBACK_API_KEY,
+          fallbackBaseUrl: process.env.OPENAI_FALLBACK_BASE_URL,
+          fallbackModel: process.env.GOVERNANCE_RESEARCH_FALLBACK_MODEL,
           timeoutMs: researchTimeoutMs,
           inputCostPerMillionUsd,
           outputCostPerMillionUsd,
