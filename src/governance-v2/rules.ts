@@ -501,44 +501,138 @@ export function reconcileAcademicDateBasis(m: Membership): Membership {
   }
   return next;
 }
+const SCHOOL_DURATION: Record<string, number> = {
+  junior_high_school: 3,
+  high_school: 3,
+  university: 4,
+};
+
+function anchorYear(m: Membership, side: "start" | "end"): number | null {
+  const duration = SCHOOL_DURATION[m.organizationType];
+  if (!duration) return null;
+  const startYear =
+    m.startYear ?? (m.startDate ? Number(m.startDate.slice(0, 4)) : undefined);
+  const endYear =
+    m.endYear ?? (m.endDate ? Number(m.endDate.slice(0, 4)) : undefined);
+  const year = side === "start" ? startYear : endYear;
+  if (year === undefined || !Number.isInteger(year)) return null;
+
+  // Reject inconsistent grade_to_academic_window evidence outright.
+  if (m.evidence?.rule === "grade_to_academic_window") {
+    const { grade, raceDate, kind } = m.evidence;
+    if (
+      typeof grade !== "number" ||
+      typeof raceDate !== "string" ||
+      (kind !== undefined && kind !== m.organizationType)
+    )
+      return null;
+    const expected = academicWindow(m.organizationType, grade, raceDate);
+    if (!expected) return null;
+    const expStart = Number(expected.startDate!.slice(0, 4));
+    const expEnd = Number(expected.endDate!.slice(0, 4));
+    if (
+      (startYear !== undefined && startYear !== expStart) ||
+      (endYear !== undefined && endYear !== expEnd)
+    )
+      return null;
+    return year;
+  }
+
+  const basis = side === "start" ? m.startBasis : m.endBasis;
+  if (basis === "source") return year;
+
+  // Legacy school rows often have a complete standard Japanese academic window
+  // (e.g. 2023-04-01..2026-03-31, span = 3 for JH/HS or 4 for university)
+  // while startDateBasis/endDateBasis remain "unknown" and dateEvidence is empty.
+  // Allow them as single-hop anchors, but do not chain off another adjacent-school estimate.
+  const adjacentRules = new Set([
+    "university_start_to_high_school",
+    "high_school_end_to_university",
+    "junior_high_school_end_to_high_school",
+    "high_school_start_to_junior_high_school",
+  ]);
+  if (
+    typeof m.evidence?.rule === "string" &&
+    adjacentRules.has(m.evidence.rule)
+  ) {
+    return null;
+  }
+  if (
+    startYear !== undefined &&
+    endYear !== undefined &&
+    endYear - startYear === duration &&
+    (!m.startDate || m.startDate === `${startYear}-04-01`) &&
+    (!m.endDate || m.endDate === `${endYear}-03-31`)
+  ) {
+    return year;
+  }
+  return null;
+}
+
 export function adjacentSchoolWindow(
   kind: string,
   memberships: Membership[],
 ): Window | null {
-  if (kind === "high_school") {
-    const anchors = memberships.filter(
-      (m) =>
-        m.organizationType === "university" &&
-        m.startDate &&
-        (m.startBasis === "source" ||
-          (m.startBasis === "inferred" &&
-            m.evidence?.rule === "grade_to_academic_window")),
-    );
-    const years = [
-      ...new Set(anchors.map((m) => Number(m.startDate!.slice(0, 4)))),
-    ];
+  if (kind === "junior_high_school") {
+    const anchors = memberships
+      .filter((m) => m.organizationType === "high_school")
+      .map((m) => ({ m, year: anchorYear(m, "start") }))
+      .filter((x): x is { m: Membership; year: number } => x.year !== null);
+    const years = [...new Set(anchors.map((x) => x.year))];
     if (years.length === 1)
       return inferredWindow(years[0] - 3, years[0], {
-        rule: "university_start_to_high_school",
-        anchorIds: anchors.map((m) => m.id),
+        rule: "high_school_start_to_junior_high_school",
+        anchorIds: anchors.map((x) => x.m.id),
       });
   }
+  if (kind === "high_school") {
+    const uniAnchors = memberships
+      .filter((m) => m.organizationType === "university")
+      .map((m) => ({ m, startYear: anchorYear(m, "start") }))
+      .filter((x): x is { m: Membership; startYear: number } => x.startYear !== null);
+    const jhAnchors = memberships
+      .filter((m) => m.organizationType === "junior_high_school")
+      .map((m) => ({ m, endYear: anchorYear(m, "end") }))
+      .filter((x): x is { m: Membership; endYear: number } => x.endYear !== null);
+
+    const candidates: Array<{ start: number; end: number; rule: string; anchorIds: string[] }> = [];
+    const uniYears = [...new Set(uniAnchors.map((x) => x.startYear))];
+    if (uniYears.length === 1) {
+      candidates.push({
+        start: uniYears[0] - 3,
+        end: uniYears[0],
+        rule: "university_start_to_high_school",
+        anchorIds: uniAnchors.map((x) => x.m.id),
+      });
+    }
+    const jhYears = [...new Set(jhAnchors.map((x) => x.endYear))];
+    if (jhYears.length === 1) {
+      candidates.push({
+        start: jhYears[0],
+        end: jhYears[0] + 3,
+        rule: "junior_high_school_end_to_high_school",
+        anchorIds: jhAnchors.map((x) => x.m.id),
+      });
+    }
+    const distinctWindows = [...new Set(candidates.map((c) => `${c.start}-${c.end}`))];
+    if (distinctWindows.length === 1) {
+      const chosen = candidates[0];
+      return inferredWindow(chosen.start, chosen.end, {
+        rule: chosen.rule,
+        anchorIds: [...new Set(candidates.flatMap((c) => c.anchorIds))],
+      });
+    }
+  }
   if (kind === "university") {
-    const anchors = memberships.filter(
-      (m) =>
-        m.organizationType === "high_school" &&
-        m.endDate &&
-        (m.endBasis === "source" ||
-          (m.endBasis === "inferred" &&
-            m.evidence?.rule === "grade_to_academic_window")),
-    );
-    const years = [
-      ...new Set(anchors.map((m) => Number(m.endDate!.slice(0, 4)))),
-    ];
+    const anchors = memberships
+      .filter((m) => m.organizationType === "high_school")
+      .map((m) => ({ m, year: anchorYear(m, "end") }))
+      .filter((x): x is { m: Membership; year: number } => x.year !== null);
+    const years = [...new Set(anchors.map((x) => x.year))];
     if (years.length === 1)
       return inferredWindow(years[0], years[0] + 4, {
         rule: "high_school_end_to_university",
-        anchorIds: anchors.map((m) => m.id),
+        anchorIds: anchors.map((x) => x.m.id),
       });
   }
   return null;

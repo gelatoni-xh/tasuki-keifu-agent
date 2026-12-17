@@ -70,12 +70,89 @@ test("alumni dates use corroborated legacy grade evidence and retain inferred pr
   assert.equal(school.operation.membership.startBasis, "inferred");
   assert.equal(school.operation.membership.endBasis, "inferred");
   assert.equal(school.operation.membership.evidence?.rule, "university_start_to_high_school");
-  // Dates without corroboration, or inconsistent with the grade, cannot anchor inference.
-  for (const evidence of [{}, { rule: "grade_to_academic_window", grade: 1, raceDate: "2024-10-19" }]) {
-    ctx.memberships[0].evidence = evidence;
-    const held = await governMemberships("b", input, ctx, res, noResearch);
-    const high = held.changes.find(c => c.operation.kind === "membership" && c.operation.membership.organizationId === "h");
-    assert.equal(high?.operation.kind === "membership" && high.operation.membership.startDate, undefined);
+  // Inconsistent grade evidence or non-standard/incomplete legacy windows cannot anchor inference.
+  ctx.memberships[0].evidence = { rule: "grade_to_academic_window", grade: 1, raceDate: "2024-10-19" };
+  const badGrade = await governMemberships("b", input, ctx, res, noResearch);
+  const badHigh = badGrade.changes.find(c => c.operation.kind === "membership" && c.operation.membership.organizationId === "h");
+  assert.equal(badHigh?.operation.kind === "membership" && badHigh.operation.membership.startDate, undefined);
+
+  // A complete legacy standard 4-year university window (even with empty evidence / unknown basis) can anchor HS dates.
+  ctx.memberships[0].evidence = {};
+  const legacyAnchored = await governMemberships("b", input, ctx, res, noResearch);
+  const legacyHigh = legacyAnchored.changes.find(c => c.operation.kind === "membership" && c.operation.membership.organizationId === "h");
+  assert.equal(legacyHigh?.operation.kind, "membership");
+  if (legacyHigh?.operation.kind === "membership") {
+    assert.equal(legacyHigh.operation.membership.startDate, "2020-04-01");
+    assert.equal(legacyHigh.operation.membership.endDate, "2023-03-31");
+  }
+
+  // Non-standard span (e.g. 2-year window with unknown basis) must NOT anchor inference.
+  ctx.memberships[0].endDate = "2025-03-31";
+  const badSpan = await governMemberships("b", input, ctx, res, noResearch);
+  const badSpanHigh = badSpan.changes.find(c => c.operation.kind === "membership" && c.operation.membership.organizationId === "h");
+  assert.equal(badSpanHigh?.operation.kind === "membership" && badSpanHigh.operation.membership.startDate, undefined);
+});
+
+test("legacy high school window anchors university and junior high school windows", async () => {
+  const { input, ctx, res } = fixture();
+  input.organizations = [{ key: "u", name: "日本体育大学", type: "university" }];
+  input.rows[0].organizationKey = "u";
+  res.organizationMap = { u: "u" };
+  ctx.organizations = [
+    { id: "h", slug: "h", nameJa: "鳥取城北高校", type: "high_school" },
+    { id: "u", slug: "u", nameJa: "日本体育大学", type: "university" },
+  ];
+  ctx.memberships = [
+    mem({
+      id: "h",
+      organizationId: "h",
+      organizationType: "high_school",
+      type: "enrolled",
+      startYear: 2023,
+      endYear: 2026,
+      startDate: "2023-04-01",
+      endDate: "2026-03-31",
+      startBasis: "unknown",
+      endBasis: "unknown",
+    }),
+  ];
+  const result = await governMemberships("b", input, ctx, res, noResearch);
+  const uni = result.changes.find(c => c.operation.kind === "membership" && c.operation.membership.organizationId === "u");
+  assert.equal(uni?.operation.kind, "membership");
+  if (uni?.operation.kind === "membership") {
+    assert.equal(uni.operation.membership.startDate, "2026-04-01");
+    assert.equal(uni.operation.membership.endDate, "2030-03-31");
+    assert.equal(uni.operation.membership.evidence?.rule, "high_school_end_to_university");
+  }
+
+  // Junior high school end -> high school window
+  const f2 = fixture();
+  f2.input.organizations = [{ key: "h", name: "豊川高校", type: "high_school" }];
+  f2.input.rows[0].organizationKey = "h";
+  f2.res.organizationMap = { h: "h" };
+  f2.ctx.organizations = [
+    { id: "j", slug: "j", nameJa: "中学校", type: "junior_high_school" },
+    { id: "h", slug: "h", nameJa: "豊川高校", type: "high_school" },
+  ];
+  f2.ctx.memberships = [
+    mem({
+      id: "j",
+      organizationId: "j",
+      organizationType: "junior_high_school",
+      type: "enrolled",
+      startYear: 2023,
+      endYear: 2026,
+      startDate: "2023-04-01",
+      endDate: "2026-03-31",
+    }),
+  ];
+  const res2 = await governMemberships("b", f2.input, f2.ctx, f2.res, noResearch);
+  const hs = res2.changes.find(c => c.operation.kind === "membership" && c.operation.membership.organizationId === "h");
+  assert.equal(hs?.operation.kind, "membership");
+  if (hs?.operation.kind === "membership") {
+    assert.equal(hs.operation.membership.startDate, "2026-04-01");
+    assert.equal(hs.operation.membership.endDate, "2029-03-31");
+    assert.equal(hs.operation.membership.evidence?.rule, "junior_high_school_end_to_high_school");
   }
 });
 
