@@ -435,6 +435,58 @@ export async function normalizePeople(
     const orgId = row.organizationKey
       ? orgs.organizationMap[row.organizationKey]
       : undefined;
+    const resolvedOrg = orgId
+      ? ctx.organizations.find((o) => o.id === orgId)
+      : undefined;
+    const isNonStandardUniversity = (name?: string | null) =>
+      !!name && /(放送大|大学院)/.test(name);
+    const isTemporarySelectType = (type?: string | null) =>
+      type === "prefecture_representative" || type === "student_union_select";
+    const confirmedHomonymPool =
+      ctx.people.filter(
+        (p) => normalizeName(p.displayNameJa) === normalizeName(row.name),
+      ).length >= 2;
+    const sameDayDifferentOrgConflict = (p: Context["people"][number]) => {
+      if (!orgId || !ctx.raceDate || isTemporarySelectType(resolvedOrg?.type))
+        return false;
+      const raceDay = ctx.raceDate.slice(0, 10);
+      return (ctx.historicalResults ?? []).some((h) => {
+        if (
+          h.personId !== p.id ||
+          !h.raceDate ||
+          !h.organizationId ||
+          h.organizationId === orgId ||
+          h.raceDate.slice(0, 10) !== raceDay
+        )
+          return false;
+        const histOrg = ctx.organizations.find((o) => o.id === h.organizationId);
+        return !isTemporarySelectType(histOrg?.type);
+      });
+    };
+    const conflictingActiveUniversity = (p: Context["people"][number]) => {
+      if (
+        !orgId ||
+        !ctx.raceDate ||
+        resolvedOrg?.type !== "university" ||
+        isNonStandardUniversity(resolvedOrg?.nameJa)
+      )
+        return false;
+      const personMems = ctx.memberships.filter((m) => m.personId === p.id);
+      if (personMems.some((m) => m.organizationId === orgId)) return false;
+      const raceDay = ctx.raceDate.slice(0, 10);
+      return personMems.some((m) => {
+        if (m.organizationType !== "university" || m.organizationId === orgId)
+          return false;
+        const otherOrg = ctx.organizations.find((o) => o.id === m.organizationId);
+        if (isNonStandardUniversity(otherOrg?.nameJa)) return false;
+        return (
+          !!m.startDate &&
+          !!m.endDate &&
+          m.startDate <= raceDay &&
+          raceDay <= m.endDate
+        );
+      });
+    };
     // Historical schools identify a person even when the current race is at university.
     const hintedOrganizations = new Set(
       [
@@ -443,6 +495,7 @@ export async function normalizePeople(
       ].filter((id): id is string => !!id),
     );
     const contradictoryCohort = (p: Context["people"][number]) => {
+      if (sameDayDifferentOrgConflict(p)) return true;
       const memberships = ctx.memberships.filter((m) => m.personId === p.id);
       return memberships.some((m) => {
         if (m.organizationId !== orgId || m.organizationType !== "university")
@@ -561,7 +614,9 @@ export async function normalizePeople(
     })();
     // An unconfirmed club/federation label must not block a unique person.
     // Keep the label only on RaceResult; it cannot create Membership evidence.
+    // Never auto-bind unconfirmed labels when the name belongs to a confirmed homonym pool.
     const uniqueUnconfirmedOrganizationMatch =
+      !confirmedHomonymPool &&
       !orgId &&
       !!sourceOrganization &&
       ["unknown", "club", "company"].includes(sourceOrganization.type) &&
@@ -569,12 +624,22 @@ export async function normalizePeople(
       candidates.length === 1 &&
       normalizeName(candidates[0].displayNameJa) === normalizeName(row.name) &&
       (!row.birthDate || !candidates[0].birthDate || row.birthDate === candidates[0].birthDate);
-    let confirmedDistinct = false;
+    const allCandidatesSameDayConflict =
+      candidates.length > 0 && candidates.every((p) => sameDayDifferentOrgConflict(p));
+    let confirmedDistinct = allCandidatesSameDayConflict;
+    const mappedPersonObj = mapped ? ctx.people.find((p) => p.id === mapped) : undefined;
+    const safeMapped =
+      mapped &&
+      mappedPersonObj &&
+      !sameDayDifferentOrgConflict(mappedPersonObj) &&
+      !conflictingActiveUniversity(mappedPersonObj)
+        ? mapped
+        : undefined;
     let id =
       (nonConflictingCandidates && !forceReview.has(row.key)
         ? nonConflictingCandidates[0].id
         : undefined) ??
-      mapped ??
+      safeMapped ??
       stableMatches.get(sourceKey) ??
       historicalMatch?.person.id ??
       (historical.length === 0 && contextual.length === 1
@@ -586,12 +651,13 @@ export async function normalizePeople(
           ? candidates.find((p) => p.birthDate === row.birthDate)!.id
           : undefined);
     if (
-      mapped &&
+      safeMapped &&
       row.birthDate &&
-      ctx.people.find((p) => p.id === mapped)?.birthDate &&
-      ctx.people.find((p) => p.id === mapped)?.birthDate !== row.birthDate
+      mappedPersonObj?.birthDate &&
+      mappedPersonObj.birthDate !== row.birthDate
     )
       id = undefined;
+    if (allCandidatesSameDayConflict) id = undefined;
     if (forceReview.has(row.key)) id = undefined;
     if (id && nonConflictingCandidates && !forceReview.has(row.key)) {
       out.metrics.normalizationRuleMatches!.push({
@@ -663,9 +729,10 @@ export async function normalizePeople(
     // Research requires an actual competing attribution, not a mere empty field/name variation.
     if (
       !id &&
+      !confirmedDistinct &&
       (candidates.length || forceReview.has(row.key)) &&
       (light || contextual.length > 1 ||
-        !!mapped ||
+        !!safeMapped ||
         (candidates.length === 1 &&
           ctx.memberships.some(
             (m) =>

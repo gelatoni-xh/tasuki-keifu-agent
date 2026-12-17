@@ -1689,3 +1689,85 @@ test("#105 verifyFacts populates competitionName on personal_best operations fro
   assert.ok(pb5k && pb5k.operation.kind === "personal_best");
   assert.equal(pb5k.operation.competitionName, "明示大会名");
 });
+
+test("same-day different-school homonym is deterministically distinct and confirmed homonym pool blocks blind unconfirmed-org auto-match", async () => {
+  const ctx = baseContext();
+  ctx.raceDate = "2025-12-06";
+  ctx.organizations = [
+    { id: "org-kanoya", slug: "kanoya", nameJa: "鹿屋体育大学", type: "university" },
+    { id: "org-niu", slug: "niu", nameJa: "長崎国際大学", type: "university" },
+  ];
+  ctx.people = [
+    { id: "p-kanoya", slug: "p-kanoya", displayNameJa: "山口大貴", displayNameKana: "ヤマグチ ダイキ" },
+  ];
+  ctx.memberships = [
+    {
+      id: "m-kanoya",
+      personId: "p-kanoya",
+      organizationId: "org-kanoya",
+      organizationType: "university",
+      type: "enrolled",
+      startYear: 2022,
+      endYear: 2026,
+      startDate: "2022-04-01",
+      endDate: "2026-03-31",
+      startBasis: "inferred",
+      endBasis: "inferred",
+      endState: "unknown",
+    },
+  ];
+  ctx.historicalResults = [
+    {
+      id: "rr-kanoya-same-day",
+      personId: "p-kanoya",
+      organizationId: "org-kanoya",
+      raceId: "race-shimabara-2025-leg4",
+      raceSlug: "shimabara-2025-leg4",
+      raceName: "第43回島原学生駅伝 4区",
+      raceDate: "2025-12-06",
+      isStarter: true,
+      sourceId: "src-shimabara",
+    },
+  ];
+  const data = baseBatch();
+  data.organizations = [{ key: "o-niu", name: "長崎国際大学", type: "university" }];
+  data.rows = [{ key: "r-niu", name: "山口 大貴", organizationKey: "o-niu", memberships: [], pbs: [] }];
+  const orgRes = {
+    organizationMap: { "o-niu": "org-niu" },
+    personMap: {},
+    findings: [],
+    changes: [],
+    metrics: emptyMetrics(),
+  };
+  let researchCalls = 0;
+  const res1 = await normalizePeople("b-same-day", data, ctx, orgRes, async () => {
+    researchCalls++;
+    assert.fail("same-day different-school homonym must not invoke LLM research");
+  });
+  assert.equal(researchCalls, 0);
+  assert.notEqual(res1.personMap["r-niu"], "p-kanoya");
+  assert.equal(res1.findings.filter((f) => f.status === "unresolved").length, 0);
+  assert.ok(res1.changes.some((c) => c.operation.kind === "create_person"));
+
+  // Confirmed homonym pool (>=2 exact same-name people in DB) must never auto-bind an unconfirmed club/association label.
+  ctx.people.push({ id: "p-niu", slug: "p-niu", displayNameJa: "山口大貴", displayNameKana: "ヤマグチ ダイキ" });
+  const data2 = baseBatch();
+  data2.organizations = [{ key: "o-chiba", name: "千葉陸協", type: "unknown" }];
+  data2.rows = [{ key: "r-chiba", name: "山口 大貴", organizationKey: "o-chiba", memberships: [], pbs: [] }];
+  const orgRes2 = { organizationMap: {}, personMap: {}, findings: [], changes: [], metrics: emptyMetrics() };
+  const res2 = await normalizePeople("b-pool", data2, ctx, orgRes2, async () => ({
+    answer: {
+      verdict: "unresolved",
+      targetId: null,
+      duplicateIds: [],
+      reason: "同名池无法确定归属",
+      evidence: [],
+      corrections: [],
+      split: null,
+    },
+    evidence: [],
+  }));
+  assert.notEqual(res2.personMap["r-chiba"], "p-kanoya");
+  assert.notEqual(res2.personMap["r-chiba"], "p-niu");
+  assert.ok(res2.findings.some((f) => f.subjectRef === "r-chiba" && f.status === "unresolved"));
+});
