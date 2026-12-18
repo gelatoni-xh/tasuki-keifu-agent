@@ -39,12 +39,24 @@ export const membershipHintSchema = z
     endState: z.enum(["unknown", "ongoing", "ended"]).default("unknown"),
   })
   .strict();
+// Reject manifest/parser formatting artifacts in person names at intake/submit time:
+// leading/trailing punctuation (-, *, ※, etc.), brackets ()/（）/[]/【】, digits, or mojibake '?'.
+// Legitimate separators (spaces, ・, ー, '.', "'", comma in "KIM, YONG SOO", internal hyphen in "Jean-Paul") remain allowed.
+const DIRTY_PERSON_NAME_RE =
+  /(^[\-\－\‐\―\—\*※◎○●★☆△▲□■†‡+/\\:,;!?・.'’]|[\-\－\‐\―\—\*※◎○●★☆△▲□■†‡+/\\:,;!?]$|[()（）\[\]【】<>《》「」0-9０-９\*※◎○●★☆△▲□■†‡+/\\:;!?=#@&%$\uFFFD])/;
+export function isCleanSourcePersonName(name: string): boolean {
+  const trimmed = name.trim();
+  return trimmed.length > 0 && !DIRTY_PERSON_NAME_RE.test(trimmed);
+}
 export const rowSchema = z
   .object({
     key: text,
     sourceKey: text.optional(),
     sourceUrl: z.url().optional(),
-    name: text,
+    name: text.refine(isCleanSourcePersonName, {
+      message:
+        "Invalid person name: contains leading/trailing symbols, brackets, digits, or corrupted characters (fix manifest parser before submitting)",
+    }),
     slug: text.optional(),
     kana: text.optional(),
     roman: text.optional(),
