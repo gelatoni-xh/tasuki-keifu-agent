@@ -43,7 +43,7 @@ export const membershipHintSchema = z
 // leading/trailing punctuation (-, *, ※, etc.), brackets ()/（）/[]/【】, digits, or mojibake '?'.
 // Legitimate separators (spaces, ・, ー, '.', "'", comma in "KIM, YONG SOO", internal hyphen in "Jean-Paul") remain allowed.
 const DIRTY_PERSON_NAME_RE =
-  /(^[\-\－\‐\―\—\*※◎○●★☆△▲□■†‡+/\\:,;!?・.'’]|[\-\－\‐\―\—\*※◎○●★☆△▲□■†‡+/\\:,;!?]$|[()（）\[\]【】<>《》「」0-9０-９\*※◎○●★☆△▲□■†‡+/\\:;!?=#@&%$\uFFFD])/;
+  /(^[\-\－\‐\―\—\*※◎○●★☆△▲□■†‡+/\\:,;!?・.'’]|[\-\－\‐\―\—\*※◎○●★☆△▲□■†‡+/\\:,;!?]$|[()（）\[\]【】<>《》「」0-9０-９\*※◎○●★☆△▲□■†‡+/\\:;!?=#@&%$\uE000-\uF8FF\uFFFD])/;
 export function isCleanSourcePersonName(name: string): boolean {
   const trimmed = name.trim();
   return trimmed.length > 0 && !DIRTY_PERSON_NAME_RE.test(trimmed);

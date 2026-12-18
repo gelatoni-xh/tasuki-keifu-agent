@@ -11,6 +11,8 @@ test("kanji display names remove inter-name whitespace", () => {
 
 test("katakana and other non-Han names retain normalized separators", () => {
   assert.equal(normalizePersonDisplayNameJa("ジョンソン　モゲニ"), "ジョンソン モゲニ");
+  assert.equal(normalizePersonDisplayNameJa("フェスタス・キモルウォ"), "フェスタス キモルウォ");
+  assert.equal(normalizePersonDisplayNameJa("ムソニ・ジョー・キアリエ"), "ムソニ ジョー キアリエ");
   assert.equal(normalizePersonDisplayNameJa("John   Smith"), "John Smith");
   assert.equal(normalizePersonDisplayNameJa("DEJEN Tesufalemweldu"), "DEJEN Tesufalemweldu");
   assert.equal(normalizePersonDisplayNameJa("Александр Иванов"), "Александр Иванов");
@@ -37,6 +39,7 @@ test("rowSchema circuit-breaks dirty symbol person names while allowing legitima
     "アモス クルガト( )",
     "107楠康成",
     "?下拓斗",
+    "吉田\uE007\uE02D也",
     "※山田太郎",
   ]) {
     assert.equal(isCleanSourcePersonName(invalid), false, `expected invalid: ${invalid}`);
