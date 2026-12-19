@@ -155,6 +155,40 @@ const createPersonDecisionSchema = z
     "create_person with sourceMappingKey requires sourceId",
   );
 
+const updatePersonDecisionSchema = z
+  .object({
+    kind: z.literal("update_person"),
+    personId: z.string().min(1),
+    displayNameJa: z.string().min(1).optional(),
+    displayNameKana: z.string().min(1).optional(),
+    displayNameRoman: z.string().min(1).optional(),
+    displayNameZh: z.string().min(1).optional(),
+    displayNameEn: z.string().min(1).optional(),
+    birthDate: z.iso.date().optional(),
+    hometown: z.string().min(1).optional(),
+    registeredPrefecture: z.string().min(1).optional(),
+    addNameVariants: z.array(z.string().min(1)).default([]),
+    sourceId: z.string().min(1).optional(),
+    reason: z.string().min(1),
+    evidence: z.array(evidenceSchema).min(1),
+    findingIds: z.array(z.string().uuid()).default([]),
+    findingKeys: z.array(findingRefSchema).default([]),
+  })
+  .strict()
+  .refine(
+    (d) =>
+      d.displayNameJa !== undefined ||
+      d.displayNameKana !== undefined ||
+      d.displayNameRoman !== undefined ||
+      d.displayNameZh !== undefined ||
+      d.displayNameEn !== undefined ||
+      d.birthDate !== undefined ||
+      d.hometown !== undefined ||
+      d.registeredPrefecture !== undefined ||
+      d.addNameVariants.length > 0,
+    "update_person requires at least one field to update",
+  );
+
 const resolveFindingDecisionSchema = z
   .object({
     kind: z.literal("resolve_finding"),
@@ -172,6 +206,7 @@ const resolveFindingDecisionSchema = z
 
 export const resolutionDecisionSchema = z.discriminatedUnion("kind", [
   createPersonDecisionSchema,
+  updatePersonDecisionSchema,
   mergePersonDecisionSchema,
   mergeOrganizationDecisionSchema,
   bindRaceResultPersonDecisionSchema,
@@ -514,6 +549,86 @@ export async function executeResolutionFile(
                 birthDate: decision.birthDate ?? null,
                 registeredPrefecture: decision.registeredPrefecture ?? null,
               },
+              sourceId: decision.sourceId ?? null,
+              metadata: { evidence: decision.evidence, reasonNote: file.reasonNote },
+            });
+            break;
+          }
+          case "update_person": {
+            const existing = (
+              await c.query('SELECT * FROM public."Person" WHERE id=$1 FOR UPDATE', [
+                decision.personId,
+              ])
+            ).rows[0];
+            if (!existing) {
+              throw new Error(`Person not found: ${decision.personId}`);
+            }
+            const updates: Record<string, unknown> = {};
+            if (decision.displayNameJa !== undefined) {
+              const normalizedJa = normalizePersonDisplayNameJa(decision.displayNameJa);
+              updates.displayNameJa = normalizedJa;
+              updates.displayNameJaSearch = normalizeName(normalizedJa);
+            }
+            for (const field of [
+              "displayNameKana",
+              "displayNameRoman",
+              "displayNameZh",
+              "displayNameEn",
+              "birthDate",
+              "hometown",
+              "registeredPrefecture",
+            ] as const) {
+              if (decision[field] !== undefined) {
+                updates[field] = decision[field];
+              }
+            }
+            const entries = Object.entries(updates);
+            if (entries.length > 0) {
+              const sets = entries.map(([field], i) => `"${field}"=$${i + 2}`).join(", ");
+              await c.query(
+                `UPDATE public."Person" SET ${sets}, "updatedAt"=clock_timestamp() WHERE id=$1`,
+                [decision.personId, ...entries.map(([, v]) => v)],
+              );
+            }
+            for (const rawVariant of decision.addNameVariants) {
+              const aliasValue = normalizePersonDisplayNameJa(rawVariant);
+              await c.query(
+                `INSERT INTO public."NameVariant" (id,value,type,"personId","sourceId","updatedAt")
+                 VALUES($1,$2,'media',$3,$4,clock_timestamp()) ON CONFLICT(id) DO NOTHING`,
+                [
+                  stableId("alias", "person", decision.personId, normalizeName(aliasValue)),
+                  aliasValue,
+                  decision.personId,
+                  decision.sourceId ?? null,
+                ],
+              );
+            }
+            await c.query('DELETE FROM public."PlayerRelationCache" WHERE "personId"=$1', [
+              decision.personId,
+            ]);
+            businessMutated = true;
+            details = {
+              personId: decision.personId,
+              updates,
+              addNameVariants: decision.addNameVariants,
+            };
+            auditId = await writeAudit(c, {
+              entityType: "Person",
+              entityId: decision.personId,
+              action: "update",
+              reasonType: "source_correction",
+              reasonNote: decision.reason,
+              actorId: file.actorId,
+              oldValue: {
+                displayNameJa: existing.displayNameJa,
+                displayNameJaSearch: existing.displayNameJaSearch,
+                displayNameKana: existing.displayNameKana,
+                displayNameRoman: existing.displayNameRoman,
+                birthDate: existing.birthDate,
+                hometown: existing.hometown,
+                registeredPrefecture: existing.registeredPrefecture,
+              },
+              newValue: updates,
               sourceId: decision.sourceId ?? null,
               metadata: { evidence: decision.evidence, reasonNote: file.reasonNote },
             });

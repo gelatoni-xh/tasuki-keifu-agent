@@ -3,6 +3,7 @@ import { DEFAULT_RESEARCH_CONCURRENCY, mapWithConcurrency } from "./config.js";
 // 修改履历或个人事实的规则、冲突分组与裁决门槛时，主动提醒用户评估观测页三语节点说明。
 // 未形成待发布版本时可暂缓更新图例，发布前须按实际规则 diff 再核对。
 import {
+  detectSuspectedGaijiDrop,
   emptyMetrics,
   type AgentResult,
   type BatchInput,
@@ -21,6 +22,7 @@ import {
   inferOrganizationTypeFromName,
   isDnsRow,
   isFormalOrganizationType,
+  isKanaKanjiSubsequenceMatch,
   isOrganizationAbbreviationRecallMatch,
   isOrganizationNameCompatibleWithType,
   isPersonRecallMatch,
@@ -635,6 +637,16 @@ export async function normalizePeople(
       !conflictingActiveUniversity(mappedPersonObj)
         ? mapped
         : undefined;
+    const gaijiSubseqCandidates = candidates.filter((p) =>
+      isKanaKanjiSubsequenceMatch(row, p),
+    );
+    const uniqueGaijiSubseqMatch =
+      !confirmedHomonymPool &&
+      gaijiSubseqCandidates.length === 1 &&
+      !contradictoryCohort(gaijiSubseqCandidates[0]) &&
+      (!row.birthDate ||
+        !gaijiSubseqCandidates[0].birthDate ||
+        row.birthDate === gaijiSubseqCandidates[0].birthDate);
     let id =
       (nonConflictingCandidates && !forceReview.has(row.key)
         ? nonConflictingCandidates[0].id
@@ -644,12 +656,14 @@ export async function normalizePeople(
       historicalMatch?.person.id ??
       (historical.length === 0 && contextual.length === 1
         ? contextual[0].id
-        : uniqueUnconfirmedOrganizationMatch
-          ? candidates[0].id
-          : row.birthDate &&
-            candidates.filter((p) => p.birthDate === row.birthDate).length === 1
-          ? candidates.find((p) => p.birthDate === row.birthDate)!.id
-          : undefined);
+        : uniqueGaijiSubseqMatch
+          ? gaijiSubseqCandidates[0].id
+          : uniqueUnconfirmedOrganizationMatch
+            ? candidates[0].id
+            : row.birthDate &&
+                candidates.filter((p) => p.birthDate === row.birthDate).length === 1
+              ? candidates.find((p) => p.birthDate === row.birthDate)!.id
+              : undefined);
     if (
       safeMapped &&
       row.birthDate &&
@@ -691,6 +705,15 @@ export async function normalizePeople(
         rule: "exact_name_kana_historical_organization",
         evidenceRefs: [`source:${row.key}`, ...historicalMatch.records.map(h => `result:${h.id}`)],
         weakerCandidateIds: candidates.filter(p => p.id !== id).map(p => p.id) });
+    }
+    if (id && uniqueGaijiSubseqMatch && gaijiSubseqCandidates[0].id === id && !mapped && !forceReview.has(row.key)) {
+      out.metrics.normalizationRuleMatches!.push({
+        subjectRef: row.key,
+        targetId: id,
+        rule: "kana_kanji_subsequence_gaiji_recall",
+        evidenceRefs: [`source:${row.key}`],
+        weakerCandidateIds: candidates.filter((p) => p.id !== id).map((p) => p.id),
+      });
     }
     if (id && uniqueUnconfirmedOrganizationMatch && !mapped && !forceReview.has(row.key)) {
       out.metrics.normalizationRuleMatches!.push({ subjectRef: row.key, targetId: id,
@@ -834,6 +857,17 @@ export async function normalizePeople(
       entityType = "governance_person_observation";
     }
     if (!id) {
+      const suspectedGaiji = candidates.length === 0 ? detectSuspectedGaijiDrop(row.name, row.kana) : null;
+      if (suspectedGaiji) {
+        out.findings.push(
+          unresolved(
+            `person:${row.key}`,
+            row.key,
+            `检测到疑似上游外字丢失截断（${suspectedGaiji}，name="${row.name}"，kana="${row.kana ?? ""}"），库内无匹配完整档案，暂停新建残缺人物，请人工核实完整姓名。`,
+            "suspected_gaiji_drop",
+          ),
+        );
+      }
       id = stableId(input.sourceId, "person", sourceKey);
       out.changes.push(
         change(

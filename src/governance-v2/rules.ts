@@ -417,6 +417,44 @@ export function isStrictPersonNameMatch(
   return personNames.some((n) => rowNames.some((v) => normalizeName(n) === normalizeName(v)));
 }
 
+function normalizeKanaForSubsequence(raw: string): string {
+  const nfkc = raw.normalize("NFKC").trim();
+  let out = "";
+  for (const ch of nfkc) {
+    if (/[\s　・･\-‐]/u.test(ch)) continue;
+    const code = ch.charCodeAt(0);
+    out += code >= 0x3041 && code <= 0x3096 ? String.fromCharCode(code + 0x60) : ch;
+  }
+  return out;
+}
+
+function isStrictSubsequence(shortStr: string, longStr: string): boolean {
+  if (!shortStr || shortStr.length >= longStr.length) return false;
+  let i = 0;
+  for (let j = 0; j < longStr.length && i < shortStr.length; j++) {
+    if (shortStr[i] === longStr[j]) i++;
+  }
+  return i === shortStr.length;
+}
+
+/**
+ * Strong recall rule for upstream gaiji drop: same normalized kana (>= 3 chars)
+ * and input kanji is a strict subsequence of the DB person's kanji missing 1–2 chars.
+ */
+export function isKanaKanjiSubsequenceMatch(
+  row: { name: string; kana?: string | null },
+  person: { displayNameJa: string; displayNameKana?: string | null; aliases?: string[] },
+): boolean {
+  if (!row.kana || !person.displayNameKana) return false;
+  const rk = normalizeKanaForSubsequence(row.kana);
+  const pk = normalizeKanaForSubsequence(person.displayNameKana);
+  if (rk.length < 3 || rk !== pk) return false;
+  const rj = normalizeSearchName(row.name);
+  const pj = normalizeSearchName(person.displayNameJa);
+  const diff = pj.length - rj.length;
+  return diff >= 1 && diff <= 2 && isStrictSubsequence(rj, pj);
+}
+
 export function isPersonRecallMatch(
   row: { name: string; kana?: string; roman?: string },
   person: { displayNameJa: string; displayNameKana?: string | null; aliases?: string[] },
@@ -432,6 +470,7 @@ export function isPersonRecallMatch(
       if (isLightweightTypoRecallMatch(v, n)) return true;
     }
   }
+  if (isKanaKanjiSubsequenceMatch(row, person)) return true;
   return false;
 }
 export function markMillis(raw: string): number | null {

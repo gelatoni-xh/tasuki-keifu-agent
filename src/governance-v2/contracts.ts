@@ -43,11 +43,91 @@ export const membershipHintSchema = z
 // leading/trailing punctuation (-, *, ※, etc.), brackets ()/（）/[]/【】, digits, or mojibake '?'.
 // Legitimate separators (spaces, ・, ー, '.', "'", comma in "KIM, YONG SOO", internal hyphen in "Jean-Paul") remain allowed.
 const DIRTY_PERSON_NAME_RE =
-  /(^[\-\－\‐\―\—\*※◎○●★☆△▲□■†‡+/\\:,;!?・.'’]|[\-\－\‐\―\—\*※◎○●★☆△▲□■†‡+/\\:,;!?]$|[()（）\[\]【】<>《》「」0-9０-９\*※◎○●★☆△▲□■†‡+/\\:;!?=#@&%$\uE000-\uF8FF\uFFFD])/;
+  /(^[\-\－\‐\―\—\*※◎○●★☆△▲□■†‡+/\\:,;!?・.'’_＿]|[\-\－\‐\―\—\*※◎○●★☆△▲□■†‡+/\\:,;!?_＿]$|[()（）\[\]【】<>《》「」0-9０-９\*※◎○●★☆△▲□■†‡+/\\:;!?=#@&%$_＿\uE000-\uF8FF\uFFFD])/;
 export function isCleanSourcePersonName(name: string): boolean {
   const trimmed = name.trim();
   return trimmed.length > 0 && !DIRTY_PERSON_NAME_RE.test(trimmed);
 }
+
+function normalizeKatakanaForGaijiCheck(raw: string): string {
+  const nfkc = raw.normalize("NFKC").trim();
+  let out = "";
+  for (const ch of nfkc) {
+    const code = ch.charCodeAt(0);
+    out += code >= 0x3041 && code <= 0x3096 ? String.fromCharCode(code + 0x60) : ch;
+  }
+  return out;
+}
+
+const GAIJI_DROP_RULES: ReadonlyArray<{
+  code: string;
+  mode: "prefix" | "suffix" | "contains";
+  kanaRe: RegExp;
+  requiredKanjiRe: RegExp;
+}> = [
+  {
+    code: "taka_missing_kou",
+    mode: "prefix",
+    kanaRe: /^タカ(?:ハシ|ダ|ギ|シマ|ハタ|ノ|ミ|ヤマ|ハラ|オキ|マツ|イ|オカ|ツ|マ|ミヤ|ク|サ|クワ|シ|イシ|ツキ|ナシ|モリ|モト|サキ|セ|ト|ヌマ|ベ|ヤ|キ)/u,
+    requiredKanjiRe: /[高髙隆孝貴崇昂喬鷹]/u,
+  },
+  {
+    code: "saki_missing_saki",
+    mode: "suffix",
+    kanaRe: /(?:サキ|ザキ)$/u,
+    requiredKanjiRe: /[崎﨑嵜咲先木㟢碕]/u,
+  },
+  {
+    code: "hama_missing_hama",
+    mode: "contains",
+    kanaRe: /ハマ/u,
+    requiredKanjiRe: /[浜濱濵]/u,
+  },
+  {
+    code: "yanagi_missing_yanagi",
+    mode: "contains",
+    kanaRe: /ヤナギ/u,
+    requiredKanjiRe: /[柳栁]/u,
+  },
+  {
+    code: "kuwa_missing_kuwa",
+    mode: "contains",
+    kanaRe: /クワ/u,
+    requiredKanjiRe: /[桑桒鍬和]/u,
+  },
+  {
+    code: "matsu_missing_matsu",
+    mode: "contains",
+    kanaRe: /マツ/u,
+    requiredKanjiRe: /[松枩末柗]/u,
+  },
+  {
+    code: "se_missing_se",
+    mode: "contains",
+    kanaRe: /セ(?:コ|ガワ|グチ|ト|ザキ|シマ|ノ)/u,
+    requiredKanjiRe: /[瀬瀨世勢妹芹早]/u,
+  },
+];
+
+/**
+ * Detect likely upstream JIS X 0208 gaiji drop where kana is intact but the
+ * corresponding kanji (髙/﨑/濵/栁/桒/枩/瀨 etc.) was silently stripped.
+ */
+export function detectSuspectedGaijiDrop(name: string, kana?: string | null): string | null {
+  if (!kana) return null;
+  const cleanJa = name.replace(/[\s　]+/gu, "");
+  if (!/[\u4e00-\u9fff]/u.test(cleanJa)) return null;
+  const nk = normalizeKatakanaForGaijiCheck(kana);
+  if (!/[\u30a0-\u30ff]/u.test(nk)) return null;
+  const surnameKana = nk.split(/[\s　]+/u).filter(Boolean)[0] ?? nk;
+  for (const rule of GAIJI_DROP_RULES) {
+    if (rule.kanaRe.test(surnameKana) && !rule.requiredKanjiRe.test(cleanJa)) {
+      return `suspected_gaiji_drop:${rule.code}`;
+    }
+  }
+  return null;
+}
+
 export const rowSchema = z
   .object({
     key: text,
@@ -55,7 +135,7 @@ export const rowSchema = z
     sourceUrl: z.url().optional(),
     name: text.refine(isCleanSourcePersonName, {
       message:
-        "Invalid person name: contains leading/trailing symbols, brackets, digits, or corrupted characters (fix manifest parser before submitting)",
+        "Invalid person name: contains leading/trailing symbols, brackets, digits, underscores, or corrupted characters (fix manifest parser before submitting)",
     }),
     slug: text.optional(),
     kana: text.optional(),
@@ -86,7 +166,17 @@ export const rowSchema = z
     grade: z.number().int().positive().optional(),
     notes: z.string().optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((row, ctx) => {
+    const gaijiIssue = detectSuspectedGaijiDrop(row.name, row.kana);
+    if (gaijiIssue) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["name"],
+        message: `Invalid person name: ${gaijiIssue} (kana="${row.kana}", name="${row.name}")`,
+      });
+    }
+  });
 export const teamSchema = z
   .object({
     organizationKey: text,
