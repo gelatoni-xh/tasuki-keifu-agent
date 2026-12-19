@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isCleanSourcePersonName, rowSchema } from "../contracts.js";
-import { normalizePersonDisplayNameJa } from "../rules.js";
+import { detectSuspectedGaijiDrop, isCleanSourcePersonName, rowSchema } from "../contracts.js";
+import { resolutionDecisionSchema } from "../resolver.js";
+import { isKanaKanjiSubsequenceMatch, normalizePersonDisplayNameJa } from "../rules.js";
 
 test("kanji display names remove inter-name whitespace", () => {
   assert.equal(normalizePersonDisplayNameJa("山田 太郎"), "山田太郎");
@@ -26,6 +27,7 @@ test("rowSchema circuit-breaks dirty symbol person names while allowing legitima
     "Jean-Paul Ndayisenga",
     "KIM, YONG SOO",
     "O'Brien Sean",
+    "小松 志",
   ]) {
     assert.equal(isCleanSourcePersonName(valid), true, `expected valid: ${valid}`);
     assert.equal(rowSchema.safeParse({ key: "r1", name: valid }).success, true);
@@ -41,8 +43,73 @@ test("rowSchema circuit-breaks dirty symbol person names while allowing legitima
     "?下拓斗",
     "吉田\uE007\uE02D也",
     "※山田太郎",
+    "長_尚汰",
+    "長＿尚汰",
   ]) {
     assert.equal(isCleanSourcePersonName(invalid), false, `expected invalid: ${invalid}`);
     assert.equal(rowSchema.safeParse({ key: "r1", name: invalid }).success, false);
   }
+});
+
+test("detectSuspectedGaijiDrop catches dropped JIS X 0208 gaiji without false positives", () => {
+  assert.equal(detectSuspectedGaijiDrop("橋 壱星", "ﾀｶﾊｼ ｲｯｾｲ"), "suspected_gaiji_drop:taka_missing_kou");
+  assert.equal(detectSuspectedGaijiDrop("大 海斗", "オオサキ カイト"), "suspected_gaiji_drop:saki_missing_saki");
+  assert.equal(detectSuspectedGaijiDrop("長 尚汰", "ナガハマ ショウタ"), "suspected_gaiji_drop:hama_missing_hama");
+  assert.equal(detectSuspectedGaijiDrop("川 太郎", "ヤナギカワ タロウ"), "suspected_gaiji_drop:yanagi_missing_yanagi");
+  assert.equal(detectSuspectedGaijiDrop("畑 大地", "クワハタ ダイチ"), "suspected_gaiji_drop:kuwa_missing_kuwa");
+  assert.equal(detectSuspectedGaijiDrop("小 龍平", "コマツ リュウヘイ"), "suspected_gaiji_drop:matsu_missing_matsu");
+  assert.equal(detectSuspectedGaijiDrop("古 太郎", "セコ タロウ"), "suspected_gaiji_drop:se_missing_se");
+
+  assert.equal(detectSuspectedGaijiDrop("髙橋 壱星", "ﾀｶﾊｼ ｲｯｾｲ"), null);
+  assert.equal(detectSuspectedGaijiDrop("佐々木 哲", "ササキ テツ"), null);
+  assert.equal(detectSuspectedGaijiDrop("小松 志", "コマツ ココロ"), null);
+  assert.equal(detectSuspectedGaijiDrop("長濵 尚汰", "ナガハマ ショウタ"), null);
+  assert.equal(rowSchema.safeParse({ key: "r1", name: "橋 壱星", kana: "ﾀｶﾊｼ ｲｯｾｲ" }).success, false);
+  assert.equal(rowSchema.safeParse({ key: "r1", name: "髙橋 壱星", kana: "ﾀｶﾊｼ ｲｯｾｲ" }).success, true);
+});
+
+test("isKanaKanjiSubsequenceMatch recalls truncated gaiji candidates", () => {
+  assert.equal(
+    isKanaKanjiSubsequenceMatch(
+      { name: "橋 壱星", kana: "ﾀｶﾊｼ ｲｯｾｲ" },
+      { displayNameJa: "髙橋壱星", displayNameKana: "タカハシ イッセイ" },
+    ),
+    true,
+  );
+  assert.equal(
+    isKanaKanjiSubsequenceMatch(
+      { name: "橋 壱星", kana: "タカハシ イッセイ" },
+      { displayNameJa: "山田太郎", displayNameKana: "ヤマダ タロウ" },
+    ),
+    false,
+  );
+  assert.equal(
+    isKanaKanjiSubsequenceMatch(
+      { name: "橋", kana: "タカハシ イッセイ" },
+      { displayNameJa: "髙橋壱星", displayNameKana: "タカハシ イッセイ" },
+    ),
+    false,
+  );
+});
+
+test("update_person resolution schema validates required update fields", () => {
+  assert.equal(
+    resolutionDecisionSchema.safeParse({
+      kind: "update_person",
+      personId: "p1",
+      displayNameJa: "髙橋壱星",
+      reason: "修复上游外字丢失",
+      evidence: [{ sourceId: "src1", quote: "ﾀｶﾊｼ ｲｯｾｲ -> 髙橋壱星" }],
+    }).success,
+    true,
+  );
+  assert.equal(
+    resolutionDecisionSchema.safeParse({
+      kind: "update_person",
+      personId: "p1",
+      reason: "empty update",
+      evidence: [{ sourceId: "src1" }],
+    }).success,
+    false,
+  );
 });
