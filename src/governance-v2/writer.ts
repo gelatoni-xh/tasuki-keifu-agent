@@ -525,19 +525,47 @@ export class BusinessWriter {
       case "team_result": {
         entityType = "TeamCompetitionResult";
         const t = op.team;
-        entityId = stableId("team", plan.editionId, op.organizationId);
-        const r = await c.query(
-          'INSERT INTO public."TeamCompetitionResult" (id,"competitionEditionId","organizationId","finalRank","finalMark","finalMarkMillis","sourceId","updatedAt") VALUES($1,$2,$3,$4,$5,$6,$7,clock_timestamp()) ON CONFLICT("competitionEditionId","organizationId") DO UPDATE SET "finalRank"=COALESCE(EXCLUDED."finalRank",public."TeamCompetitionResult"."finalRank"),"finalMark"=COALESCE(EXCLUDED."finalMark",public."TeamCompetitionResult"."finalMark"),"finalMarkMillis"=COALESCE(EXCLUDED."finalMarkMillis",public."TeamCompetitionResult"."finalMarkMillis"),"updatedAt"=clock_timestamp() RETURNING id',
-          [
-            entityId,
-            plan.editionId,
-            op.organizationId,
-            t.finalRank ?? null,
-            t.finalMark ?? null,
-            t.finalMark ? markMillis(t.finalMark) : null,
-            plan.sourceId,
-          ],
-        );
+        const orgId = op.organizationId ?? null;
+        const snapshot = orgId ? null : (op.teamNameSnapshot?.trim() || null);
+        if (!orgId && !snapshot) {
+          throw new Error(`Team result requires organizationId or teamNameSnapshot: ${t.organizationKey}`);
+        }
+        const teamNotes =
+          t.leg === undefined
+            ? (t.notes ?? null)
+            : t.notes && /\bOP\b|オープン/u.test(t.notes)
+              ? t.notes
+              : null;
+        entityId = orgId
+          ? stableId("team", plan.editionId, orgId)
+          : stableId("team-snapshot", plan.editionId, snapshot!);
+        const r = orgId
+          ? await c.query(
+              'INSERT INTO public."TeamCompetitionResult" (id,"competitionEditionId","organizationId","teamNameSnapshot","finalRank","finalMark","finalMarkMillis",notes,"sourceId","updatedAt") VALUES($1,$2,$3,NULL,$4,$5,$6,$7,$8,clock_timestamp()) ON CONFLICT("competitionEditionId","organizationId") DO UPDATE SET "finalRank"=COALESCE(EXCLUDED."finalRank",public."TeamCompetitionResult"."finalRank"),"finalMark"=COALESCE(EXCLUDED."finalMark",public."TeamCompetitionResult"."finalMark"),"finalMarkMillis"=COALESCE(EXCLUDED."finalMarkMillis",public."TeamCompetitionResult"."finalMarkMillis"),notes=COALESCE(EXCLUDED.notes,public."TeamCompetitionResult".notes),"updatedAt"=clock_timestamp() RETURNING id',
+              [
+                entityId,
+                plan.editionId,
+                orgId,
+                t.finalRank ?? null,
+                t.finalMark ?? null,
+                t.finalMark ? markMillis(t.finalMark) : null,
+                teamNotes,
+                plan.sourceId,
+              ],
+            )
+          : await c.query(
+              'INSERT INTO public."TeamCompetitionResult" (id,"competitionEditionId","organizationId","teamNameSnapshot","finalRank","finalMark","finalMarkMillis",notes,"sourceId","updatedAt") VALUES($1,$2,NULL,$3,$4,$5,$6,$7,$8,clock_timestamp()) ON CONFLICT("competitionEditionId","teamNameSnapshot") WHERE "organizationId" IS NULL AND "teamNameSnapshot" IS NOT NULL DO UPDATE SET "finalRank"=COALESCE(EXCLUDED."finalRank",public."TeamCompetitionResult"."finalRank"),"finalMark"=COALESCE(EXCLUDED."finalMark",public."TeamCompetitionResult"."finalMark"),"finalMarkMillis"=COALESCE(EXCLUDED."finalMarkMillis",public."TeamCompetitionResult"."finalMarkMillis"),notes=COALESCE(EXCLUDED.notes,public."TeamCompetitionResult".notes),"updatedAt"=clock_timestamp() RETURNING id',
+              [
+                entityId,
+                plan.editionId,
+                snapshot,
+                t.finalRank ?? null,
+                t.finalMark ?? null,
+                t.finalMark ? markMillis(t.finalMark) : null,
+                teamNotes,
+                plan.sourceId,
+              ],
+            );
         entityId = r.rows[0].id;
         // Qualifiers have overall team totals without ekiden legs.
         if (t.leg === undefined) break;
@@ -942,6 +970,8 @@ function businessDiff(
       break;
     case "team_result":
       after = {
+        organizationId: op.organizationId ?? null,
+        teamNameSnapshot: op.teamNameSnapshot ?? null,
         finalRank: op.team.finalRank ?? null,
         finalMark: op.team.finalMark ?? null,
         cumulativeMark: op.team.cumulativeMark ?? null,

@@ -1668,18 +1668,20 @@ export function buildPlan(
       "保存原始比赛成绩及年级快照",
     ),
   );
-  // 未确认组织仅保存个人成绩上的参赛名称；队伍表要求真实组织外键。
-  const teams = input.teams.filter((t) => !["unknown", "club", "company"].includes(
-    input.organizations.find((o) => o.key === t.organizationKey)!.type,
-  )).map((t) => {
-    if (!res.organizationMap[t.organizationKey])
+  // 未确认的俱乐部/混成/临时队伍以 teamNameSnapshot 写入队伍总成绩；正规高校/大学/实业团/都道府县仍要求归一化组织外键。
+  const teams = input.teams.map((t) => {
+    const sourceOrg = input.organizations.find((o) => o.key === t.organizationKey)!;
+    const organizationId = res.organizationMap[t.organizationKey];
+    if (!organizationId && !["unknown", "club", "company"].includes(sourceOrg.type)) {
       throw new Error(`Team result requires a normalized organization: ${t.organizationKey}`);
+    }
     return change(
       batchId,
       `team:${t.organizationKey}:${t.leg ?? "overall"}`,
       {
         kind: "team_result",
-        organizationId: res.organizationMap[t.organizationKey],
+        organizationId: organizationId ?? null,
+        teamNameSnapshot: organizationId ? null : sourceOrg.name,
         team: t,
       },
       "import",

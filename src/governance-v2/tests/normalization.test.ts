@@ -23,7 +23,7 @@ function context(): Context {
     historicalResults: ["a", "b"].map(k => ({ id: `h${k}`, personId: `p${k}`, organizationId: "o1", organizationName: "試験高校", raceId: "old", raceSlug: "ordinary-332-heat-1", raceName: "普通", notes: "DNS", isStarter: false })),
   };
 }
-test("ekiden snapshot-only teams retain all individual results without organization-backed team writes", () => {
+test("ekiden snapshot-only teams retain all individual results and emit snapshot-backed team writes", () => {
   const data = input();
   data.organizations = [
     { key: "known", name: "花王", type: "corporate_team" },
@@ -36,13 +36,20 @@ test("ekiden snapshot-only teams retain all individual results without organizat
   const plan = buildPlan("batch", data, context(), resolution, emptyAgent("membership"), emptyAgent("person_facts"), "apply");
   assert.equal(plan.changes.filter(c => c.operation.kind === "race_result").length, 4);
   const teams = plan.changes.filter(c => c.operation.kind === "team_result");
-  assert.equal(teams.length, 1);
-  assert.equal(teams[0].operation.kind === "team_result" && teams[0].operation.organizationId, "o1");
+  assert.equal(teams.length, 4);
+  const knownTeam = teams.find(c => c.operation.kind === "team_result" && c.operation.team.organizationKey === "known")!.operation;
+  assert.ok(knownTeam.kind === "team_result");
+  assert.equal(knownTeam.organizationId, "o1");
+  assert.equal(knownTeam.teamNameSnapshot, null);
   for (const type of ["unknown", "club", "company"]) {
     const result = plan.changes.find(c => c.operation.kind === "race_result" && c.operation.row.key === type)!.operation;
     assert.ok(result.kind === "race_result");
     assert.equal(result.organizationNameSnapshot, `仮称${type}`);
     assert.equal(result.organizationId, undefined);
+    const snapTeam = teams.find(c => c.operation.kind === "team_result" && c.operation.team.organizationKey === type)!.operation;
+    assert.ok(snapTeam.kind === "team_result");
+    assert.equal(snapTeam.organizationId, null);
+    assert.equal(snapTeam.teamNameSnapshot, `仮称${type}`);
   }
   assert.throws(() => buildPlan("batch", data, context(), { ...resolution, organizationMap: {} }, emptyAgent("membership"), emptyAgent("person_facts"), "apply"), /requires a normalized organization/);
 });
@@ -783,6 +790,27 @@ test("team writer stores qualifier totals without snapshots and preserves ekiden
     assert.equal(queries.filter(sql => sql.startsWith('INSERT INTO public."TeamCompetitionLegSnapshot"')).length, leg ? 1 : 0);
     assert.equal(queries.filter(sql => sql.startsWith('INSERT INTO public."AuditLog"')).length, 1);
   }
+});
+
+test("team writer stores snapshot-only teams via partial unique index and preserves OP notes", async () => {
+  const data = input();
+  data.organizations = [{ key: "mix", name: "混成チーム１", type: "club" }];
+  data.rows = [{ key: "r1", name: "選手A", organizationKey: "mix", mark: "30:00", memberships: [], pbs: [] }];
+  data.teams = [{ organizationKey: "mix", leg: 1, finalRank: null, finalMark: "3:36:59", cumulativeMark: "30:00", notes: "OP" }];
+  const resolution = { organizationMap: {}, personMap: { r1: "p1" }, findings: [], changes: [], metrics: emptyMetrics() };
+  const emptyAgent = (agentKey: string) => ({ agentKey, skipped: true, findings: [], changes: [], metrics: emptyMetrics() });
+  const plan = buildPlan("batch", data, context(), resolution, emptyAgent("membership"), emptyAgent("person_facts"), "apply");
+  const team = plan.changes.find(c => c.operation.kind === "team_result")!;
+  const calls: Array<{ sql: string; params?: unknown[] }> = [];
+  const client = { query: async (sql: string, params?: unknown[]) => { calls.push({ sql, params }); return { rows: [{ id: "snap-team-id" }] }; } } as unknown as PoolClient;
+  const writer = new BusinessWriter({} as GovernanceDB, true);
+  await writer["execute"](client, plan, team);
+  const teamInsert = calls.find(c => c.sql.startsWith('INSERT INTO public."TeamCompetitionResult"'));
+  assert.ok(teamInsert);
+  assert.match(teamInsert.sql, /ON CONFLICT\("competitionEditionId","teamNameSnapshot"\) WHERE "organizationId" IS NULL AND "teamNameSnapshot" IS NOT NULL/);
+  assert.equal(teamInsert.params?.[2], "混成チーム１");
+  assert.equal(teamInsert.params?.[6], "OP");
+  assert.equal(calls.filter(c => c.sql.startsWith('INSERT INTO public."TeamCompetitionLegSnapshot"')).length, 1);
 });
 
 test("kanji variant candidates are recalled for triage without auto-merging on exact name rule", async () => {

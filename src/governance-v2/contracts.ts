@@ -412,7 +412,8 @@ export type Operation =
     }
   | {
       kind: "team_result";
-      organizationId: string;
+      organizationId?: string | null;
+      teamNameSnapshot?: string | null;
       team: z.infer<typeof teamSchema>;
     }
   | {
