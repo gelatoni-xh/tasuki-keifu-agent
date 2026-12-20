@@ -17,10 +17,20 @@ export const orgTypes = [
   "organizer",
 ] as const;
 export const dateBasis = z.enum(["unknown", "source", "inferred"]);
+// Reject PDF font CJK Radicals Supplement / Kangxi Radicals (U+2E80-U+2FDF),
+// Private Use Area gaiji (U+E000-U+F8FF), and replacement char (U+FFFD).
+const CORRUPTED_CJK_CHAR_RE = /[\u2E80-\u2FDF\uE000-\uF8FF\uFFFD]/;
+export function isCleanSourceOrgName(name: string): boolean {
+  const trimmed = name.trim();
+  return trimmed.length > 0 && !CORRUPTED_CJK_CHAR_RE.test(trimmed);
+}
 export const orgSchema = z
   .object({
     key: text,
-    name: text,
+    name: text.refine(isCleanSourceOrgName, {
+      message:
+        "Invalid organization name: contains CJK radical codepoints (U+2E80-U+2FDF), PUA gaiji, or replacement characters (normalize PDF text before submitting)",
+    }),
     slug: text.optional(),
     type: z.enum(orgTypes).default("unknown"),
     sourceKey: text.optional(),
@@ -43,7 +53,7 @@ export const membershipHintSchema = z
 // leading/trailing punctuation (-, *, ※, etc.), brackets ()/（）/[]/【】, digits, or mojibake '?'.
 // Legitimate separators (spaces, ・, ー, '.', "'", comma in "KIM, YONG SOO", internal hyphen in "Jean-Paul") remain allowed.
 const DIRTY_PERSON_NAME_RE =
-  /(^[\-\－\‐\―\—\*※◎○●★☆△▲□■†‡+/\\:,;!?・.'’_＿]|[\-\－\‐\―\—\*※◎○●★☆△▲□■†‡+/\\:,;!?_＿]$|[()（）\[\]【】<>《》「」0-9０-９\*※◎○●★☆△▲□■†‡+/\\:;!?=#@&%$_＿\uE000-\uF8FF\uFFFD])/;
+  /(^[\-\－\‐\―\—\*※◎○●★☆△▲□■†‡+/\\:,;!?・.'’_＿]|[\-\－\‐\―\—\*※◎○●★☆△▲□■†‡+/\\:,;!?_＿]$|[()（）\[\]【】<>《》「」0-9０-９\*※◎○●★☆△▲□■†‡+/\\:;!?=#@&%$_＿\u2E80-\u2FDF\uE000-\uF8FF\uFFFD])/;
 export function isCleanSourcePersonName(name: string): boolean {
   const trimmed = name.trim();
   return trimmed.length > 0 && !DIRTY_PERSON_NAME_RE.test(trimmed);

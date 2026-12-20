@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { detectSuspectedGaijiDrop, isCleanSourcePersonName, rowSchema } from "../contracts.js";
+import { detectSuspectedGaijiDrop, isCleanSourceOrgName, isCleanSourcePersonName, orgSchema, rowSchema } from "../contracts.js";
 import { resolutionDecisionSchema } from "../resolver.js";
 import { isKanaKanjiSubsequenceMatch, normalizePersonDisplayNameJa } from "../rules.js";
 
@@ -45,9 +45,21 @@ test("rowSchema circuit-breaks dirty symbol person names while allowing legitima
     "※山田太郎",
     "長_尚汰",
     "長＿尚汰",
+    "\u2ED1田泰史",
+    "\u2EE4嶽悠斗",
   ]) {
     assert.equal(isCleanSourcePersonName(invalid), false, `expected invalid: ${invalid}`);
     assert.equal(rowSchema.safeParse({ key: "r1", name: invalid }).success, false);
+  }
+});
+
+test("orgSchema rejects CJK Radicals Supplement / Kangxi Radicals and PUA characters", () => {
+  assert.equal(isCleanSourceOrgName("青山学院大学"), true);
+  assert.equal(orgSchema.safeParse({ key: "o1", name: "青山学院大学", type: "university" }).success, true);
+
+  for (const invalid of ["\u2ED8山学院大学", "\u2FAD山学院大学", "東海大\uE00B幌"]) {
+    assert.equal(isCleanSourceOrgName(invalid), false, `expected invalid org: ${invalid}`);
+    assert.equal(orgSchema.safeParse({ key: "o1", name: invalid, type: "university" }).success, false);
   }
 });
 
