@@ -180,6 +180,7 @@ export const rowSchema = z
 export const teamSchema = z
   .object({
     organizationKey: text,
+    squadLabel: z.string().trim().max(16).optional(),
     finalRank: z.number().int().positive().nullable().optional(),
     finalMark: text.optional(),
     leg: z.number().int().positive().optional(),

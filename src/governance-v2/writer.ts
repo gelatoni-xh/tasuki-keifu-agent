@@ -526,6 +526,7 @@ export class BusinessWriter {
         entityType = "TeamCompetitionResult";
         const t = op.team;
         const orgId = op.organizationId ?? null;
+        const squadLabel = orgId ? (t.squadLabel?.trim() ?? "") : "";
         const snapshot = orgId ? null : (op.teamNameSnapshot?.trim() || null);
         if (!orgId && !snapshot) {
           throw new Error(`Team result requires organizationId or teamNameSnapshot: ${t.organizationKey}`);
@@ -537,15 +538,18 @@ export class BusinessWriter {
               ? t.notes
               : null;
         entityId = orgId
-          ? stableId("team", plan.editionId, orgId)
+          ? squadLabel
+            ? stableId("team", plan.editionId, orgId, squadLabel)
+            : stableId("team", plan.editionId, orgId)
           : stableId("team-snapshot", plan.editionId, snapshot!);
         const r = orgId
           ? await c.query(
-              'INSERT INTO public."TeamCompetitionResult" (id,"competitionEditionId","organizationId","teamNameSnapshot","finalRank","finalMark","finalMarkMillis",notes,"sourceId","updatedAt") VALUES($1,$2,$3,NULL,$4,$5,$6,$7,$8,clock_timestamp()) ON CONFLICT("competitionEditionId","organizationId") DO UPDATE SET "finalRank"=COALESCE(EXCLUDED."finalRank",public."TeamCompetitionResult"."finalRank"),"finalMark"=COALESCE(EXCLUDED."finalMark",public."TeamCompetitionResult"."finalMark"),"finalMarkMillis"=COALESCE(EXCLUDED."finalMarkMillis",public."TeamCompetitionResult"."finalMarkMillis"),notes=COALESCE(EXCLUDED.notes,public."TeamCompetitionResult".notes),"updatedAt"=clock_timestamp() RETURNING id',
+              'INSERT INTO public."TeamCompetitionResult" (id,"competitionEditionId","organizationId","squadLabel","teamNameSnapshot","finalRank","finalMark","finalMarkMillis",notes,"sourceId","updatedAt") VALUES($1,$2,$3,$4,NULL,$5,$6,$7,$8,$9,clock_timestamp()) ON CONFLICT("competitionEditionId","organizationId","squadLabel") WHERE "organizationId" IS NOT NULL DO UPDATE SET "finalRank"=COALESCE(EXCLUDED."finalRank",public."TeamCompetitionResult"."finalRank"),"finalMark"=COALESCE(EXCLUDED."finalMark",public."TeamCompetitionResult"."finalMark"),"finalMarkMillis"=COALESCE(EXCLUDED."finalMarkMillis",public."TeamCompetitionResult"."finalMarkMillis"),notes=COALESCE(EXCLUDED.notes,public."TeamCompetitionResult".notes),"updatedAt"=clock_timestamp() RETURNING id',
               [
                 entityId,
                 plan.editionId,
                 orgId,
+                squadLabel,
                 t.finalRank ?? null,
                 t.finalMark ?? null,
                 t.finalMark ? markMillis(t.finalMark) : null,
@@ -554,7 +558,7 @@ export class BusinessWriter {
               ],
             )
           : await c.query(
-              'INSERT INTO public."TeamCompetitionResult" (id,"competitionEditionId","organizationId","teamNameSnapshot","finalRank","finalMark","finalMarkMillis",notes,"sourceId","updatedAt") VALUES($1,$2,NULL,$3,$4,$5,$6,$7,$8,clock_timestamp()) ON CONFLICT("competitionEditionId","teamNameSnapshot") WHERE "organizationId" IS NULL AND "teamNameSnapshot" IS NOT NULL DO UPDATE SET "finalRank"=COALESCE(EXCLUDED."finalRank",public."TeamCompetitionResult"."finalRank"),"finalMark"=COALESCE(EXCLUDED."finalMark",public."TeamCompetitionResult"."finalMark"),"finalMarkMillis"=COALESCE(EXCLUDED."finalMarkMillis",public."TeamCompetitionResult"."finalMarkMillis"),notes=COALESCE(EXCLUDED.notes,public."TeamCompetitionResult".notes),"updatedAt"=clock_timestamp() RETURNING id',
+              'INSERT INTO public."TeamCompetitionResult" (id,"competitionEditionId","organizationId","squadLabel","teamNameSnapshot","finalRank","finalMark","finalMarkMillis",notes,"sourceId","updatedAt") VALUES($1,$2,NULL,\'\',$3,$4,$5,$6,$7,$8,clock_timestamp()) ON CONFLICT("competitionEditionId","teamNameSnapshot") WHERE "organizationId" IS NULL AND "teamNameSnapshot" IS NOT NULL DO UPDATE SET "finalRank"=COALESCE(EXCLUDED."finalRank",public."TeamCompetitionResult"."finalRank"),"finalMark"=COALESCE(EXCLUDED."finalMark",public."TeamCompetitionResult"."finalMark"),"finalMarkMillis"=COALESCE(EXCLUDED."finalMarkMillis",public."TeamCompetitionResult"."finalMarkMillis"),notes=COALESCE(EXCLUDED.notes,public."TeamCompetitionResult".notes),"updatedAt"=clock_timestamp() RETURNING id',
               [
                 entityId,
                 plan.editionId,
@@ -730,7 +734,7 @@ async function merge(
   } else {
     const collisions = (
       await c.query(
-        'SELECT 1 FROM public."TeamCompetitionResult" a JOIN public."TeamCompetitionResult" b ON a."competitionEditionId"=b."competitionEditionId" WHERE a."organizationId"=$1 AND b."organizationId"=$2 LIMIT 1',
+        'SELECT 1 FROM public."TeamCompetitionResult" a JOIN public."TeamCompetitionResult" b ON a."competitionEditionId"=b."competitionEditionId" AND a."squadLabel"=b."squadLabel" WHERE a."organizationId"=$1 AND b."organizationId"=$2 LIMIT 1',
         [op.canonicalId, op.duplicateId],
       )
     ).rowCount;
@@ -971,6 +975,7 @@ function businessDiff(
     case "team_result":
       after = {
         organizationId: op.organizationId ?? null,
+        squadLabel: op.organizationId ? (op.team.squadLabel?.trim() ?? "") : "",
         teamNameSnapshot: op.teamNameSnapshot ?? null,
         finalRank: op.team.finalRank ?? null,
         finalMark: op.team.finalMark ?? null,

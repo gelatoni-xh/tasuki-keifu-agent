@@ -852,3 +852,16 @@ test("normalization deep research treats research_has_no_verified_source_referen
   );
   assert.ok(result.findings.some(f => f.subjectRef === "v1" && f.status === "unresolved"));
 });
+
+test("buildPlan preserves distinct changeKeys and squadLabels for multi-squad teams of the same organization", async () => {
+  const data = input();
+  data.teams = [
+    { organizationKey: "o", squadLabel: "A", finalRank: 1, finalMark: "2:03:41", leg: 1, cumulativeRank: 1, cumulativeMark: "29:32" },
+    { organizationKey: "o", squadLabel: "B", finalRank: 5, finalMark: "2:05:46", leg: 1, cumulativeRank: 5, cumulativeMark: "29:35" },
+  ];
+  const result = await buildBatchGraph({ loadContext: async () => context(), research: match }).invoke({ batchId: "b", input: data, mode: "dry_run" });
+  const teamChanges = result.plan.changes.filter(c => c.operation.kind === "team_result");
+  assert.equal(teamChanges.length, 2);
+  assert.deepEqual(teamChanges.map(c => c.key), ["team:o:A:1", "team:o:B:1"]);
+  assert.deepEqual(teamChanges.map(c => c.operation.kind === "team_result" ? [c.operation.organizationId, c.operation.team.squadLabel] : null), [["o1", "A"], ["o1", "B"]]);
+});
