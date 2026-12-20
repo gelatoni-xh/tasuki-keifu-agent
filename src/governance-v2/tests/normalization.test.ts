@@ -865,3 +865,16 @@ test("buildPlan preserves distinct changeKeys and squadLabels for multi-squad te
   assert.deepEqual(teamChanges.map(c => c.key), ["team:o:A:1", "team:o:B:1"]);
   assert.deepEqual(teamChanges.map(c => c.operation.kind === "team_result" ? [c.operation.organizationId, c.operation.team.squadLabel] : null), [["o1", "A"], ["o1", "B"]]);
 });
+
+test("student_union_select organizations stay snapshot-only without creating Organization entities", async () => {
+  const data = input();
+  data.organizations = [{ key: "union", name: "関東学生連合", type: "student_union_select" }];
+  data.rows = [{ key: "u1", name: "選手a", organizationKey: "union", memberships: [], pbs: [] }];
+  data.teams = [{ organizationKey: "union", finalRank: null, finalMark: "11:00:00", leg: 1, cumulativeRank: null, cumulativeMark: "1:02:00", notes: "OP" }];
+  const result = await buildBatchGraph({ loadContext: async () => context(), research: match }).invoke({ batchId: "b", input: data, mode: "dry_run" });
+  assert.equal(result.plan.changes.filter(c => c.operation.kind === "create_organization").length, 0);
+  const teamChanges = result.plan.changes.filter(c => c.operation.kind === "team_result");
+  assert.equal(teamChanges.length, 1);
+  assert.equal(teamChanges[0].operation.kind === "team_result" ? teamChanges[0].operation.organizationId : "bad", null);
+  assert.equal(teamChanges[0].operation.kind === "team_result" ? teamChanges[0].operation.teamNameSnapshot : null, "関東学生連合");
+});

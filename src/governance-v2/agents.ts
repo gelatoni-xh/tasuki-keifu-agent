@@ -149,7 +149,7 @@ export async function normalizeOrganizations(
   };
   for (const org of input.organizations) {
     out.metrics.ruleDecisions++;
-    if (["club", "company"].includes(org.type)) continue;
+    if (["club", "company", "student_union_select"].includes(org.type)) continue;
     const name = normalizeName(org.name),
       identity = `${name}:${org.type}`;
     const rawMapped = ctx.sourceMappings.find(
@@ -621,7 +621,7 @@ export async function normalizePeople(
       !confirmedHomonymPool &&
       !orgId &&
       !!sourceOrganization &&
-      ["unknown", "club", "company"].includes(sourceOrganization.type) &&
+      ["unknown", "club", "company", "student_union_select"].includes(sourceOrganization.type) &&
       input.rows.filter((r) => r.organizationKey === row.organizationKey).length === 1 &&
       candidates.length === 1 &&
       normalizeName(candidates[0].displayNameJa) === normalizeName(row.name) &&
@@ -1672,7 +1672,7 @@ export function buildPlan(
   const teams = input.teams.map((t) => {
     const sourceOrg = input.organizations.find((o) => o.key === t.organizationKey)!;
     const organizationId = res.organizationMap[t.organizationKey];
-    if (!organizationId && !["unknown", "club", "company"].includes(sourceOrg.type)) {
+    if (!organizationId && !["unknown", "club", "company", "student_union_select"].includes(sourceOrg.type)) {
       throw new Error(`Team result requires a normalized organization: ${t.organizationKey}`);
     }
     const squadSuffix = t.squadLabel?.trim() ? `:${t.squadLabel.trim()}` : "";
