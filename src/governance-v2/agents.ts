@@ -1675,9 +1675,10 @@ export function buildPlan(
     if (!organizationId && !["unknown", "club", "company"].includes(sourceOrg.type)) {
       throw new Error(`Team result requires a normalized organization: ${t.organizationKey}`);
     }
+    const squadSuffix = t.squadLabel?.trim() ? `:${t.squadLabel.trim()}` : "";
     return change(
       batchId,
-      `team:${t.organizationKey}:${t.leg ?? "overall"}`,
+      `team:${t.organizationKey}${squadSuffix}:${t.leg ?? "overall"}`,
       {
         kind: "team_result",
         organizationId: organizationId ?? null,
