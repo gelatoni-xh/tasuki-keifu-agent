@@ -76,6 +76,7 @@ test("detectSuspectedGaijiDrop catches dropped JIS X 0208 gaiji without false po
   assert.equal(detectSuspectedGaijiDrop("佐々木 哲", "ササキ テツ"), null);
   assert.equal(detectSuspectedGaijiDrop("小松 志", "コマツ ココロ"), null);
   assert.equal(detectSuspectedGaijiDrop("長濵 尚汰", "ナガハマ ショウタ"), null);
+  assert.equal(detectSuspectedGaijiDrop("長谷川暖人", "ハセガワ ハルト"), null);
   assert.equal(rowSchema.safeParse({ key: "r1", name: "橋 壱星", kana: "ﾀｶﾊｼ ｲｯｾｲ" }).success, false);
   assert.equal(rowSchema.safeParse({ key: "r1", name: "髙橋 壱星", kana: "ﾀｶﾊｼ ｲｯｾｲ" }).success, true);
 });

@@ -115,7 +115,7 @@ const GAIJI_DROP_RULES: ReadonlyArray<{
     code: "se_missing_se",
     mode: "contains",
     kanaRe: /セ(?:コ|ガワ|グチ|ト|ザキ|シマ|ノ)/u,
-    requiredKanjiRe: /[瀬瀨世勢妹芹早]/u,
+    requiredKanjiRe: /[瀬瀨世勢妹芹早谷]/u,
   },
 ];
 
