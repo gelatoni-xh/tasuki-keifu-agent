@@ -6,7 +6,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "governance:event": "tsx src/governance-v2/cli.ts",
-    "test:governance": "node --import tsx --test src/governance-v2/tests/config.test.ts src/governance-v2/tests/rules.test.ts src/governance-v2/tests/membership.test.ts src/governance-v2/tests/registration.test.ts src/governance-v2/tests/research.test.ts src/governance-v2/tests/normalization.test.ts src/governance-v2/tests/name-contract.test.ts src/governance-v2/tests/tracing.test.ts src/governance-v2/tests/wave3.test.ts",
+    "test:governance": "node --import tsx --test src/governance-v2/tests/config.test.ts src/governance-v2/tests/rules.test.ts src/governance-v2/tests/membership.test.ts src/governance-v2/tests/registration.test.ts src/governance-v2/tests/research.test.ts src/governance-v2/tests/normalization.test.ts src/governance-v2/tests/name-contract.test.ts src/governance-v2/tests/person-slug.test.ts src/governance-v2/tests/tracing.test.ts src/governance-v2/tests/wave3.test.ts",
     "test:governance:integration": "node --import tsx --test src/governance-v2/tests/integration.test.ts"
   },
   "dependencies": {
