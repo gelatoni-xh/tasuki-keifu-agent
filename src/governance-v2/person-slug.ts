@@ -82,3 +82,20 @@ export async function recordFormerPersonSlug(
     [randomUUID(), formerSlug, FORMER_SLUG_LANGUAGE, personId],
   );
 }
+
+export async function recordFormerOrganizationSlug(
+  c: PoolClient,
+  organizationId: string,
+  formerSlug: string,
+): Promise<void> {
+  if (!formerSlug) return;
+  const exists = await c.query(
+    'SELECT id FROM public."NameVariant" WHERE "organizationId"=$1 AND value=$2 AND language=$3 AND type=\'former\' LIMIT 1',
+    [organizationId, formerSlug, FORMER_SLUG_LANGUAGE],
+  );
+  if (exists.rowCount) return;
+  await c.query(
+    'INSERT INTO public."NameVariant" (id,value,language,type,"isPrimary","organizationId","createdAt","updatedAt") VALUES($1,$2,$3,\'former\',false,$4,clock_timestamp(),clock_timestamp())',
+    [randomUUID(), formerSlug, FORMER_SLUG_LANGUAGE, organizationId],
+  );
+}
