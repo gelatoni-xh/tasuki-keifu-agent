@@ -1,6 +1,7 @@
 import {
   buildReadablePersonSlug,
   isOpaquePersonSlug,
+  recordFormerOrganizationSlug,
   recordFormerPersonSlug,
   resolveAvailablePersonSlug,
 } from "./person-slug.js";
@@ -820,6 +821,8 @@ async function merge(
   );
   if (person && duplicate.slug) {
     await recordFormerPersonSlug(c, op.canonicalId, duplicate.slug);
+  } else if (!person && duplicate.slug) {
+    await recordFormerOrganizationSlug(c, op.canonicalId, duplicate.slug);
   }
   if (person)
     await c.query(
