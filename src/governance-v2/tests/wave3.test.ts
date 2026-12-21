@@ -1771,3 +1771,73 @@ test("same-day different-school homonym is deterministically distinct and confir
   assert.notEqual(res2.personMap["r-chiba"], "p-niu");
   assert.ok(res2.findings.some((f) => f.subjectRef === "r-chiba" && f.status === "unresolved"));
 });
+
+test("educational stage timeline inversion deterministically separates junior high homonym from older HS/university runner", async () => {
+  const ctx = baseContext();
+  ctx.raceDate = "2026-01-18";
+  ctx.organizations = [
+    { id: "org-rakunan", slug: "rakunan", nameJa: "洛南高校", type: "high_school" },
+    { id: "org-chuo", slug: "chuo", nameJa: "中央大学", type: "university" },
+    { id: "org-ouchi", slug: "ouchi-jhs", nameJa: "山口市立大内中学校", type: "junior_high_school" },
+    { id: "org-yamaguchi", slug: "yamaguchi-pref", nameJa: "山口県", type: "prefecture_representative" },
+  ];
+  ctx.people = [
+    { id: "p-chuo", slug: "miyake-chuo", displayNameJa: "三宅悠斗" },
+  ];
+  ctx.memberships = [
+    {
+      id: "m-hs",
+      personId: "p-chuo",
+      organizationId: "org-rakunan",
+      organizationType: "high_school",
+      type: "enrolled",
+      startDate: "2022-04-01",
+      endDate: "2025-03-31",
+      startBasis: "inferred",
+      endBasis: "inferred",
+      endState: "ended",
+    },
+    {
+      id: "m-univ",
+      personId: "p-chuo",
+      organizationId: "org-chuo",
+      organizationType: "university",
+      type: "enrolled",
+      startDate: "2025-04-01",
+      endDate: "2029-03-31",
+      startBasis: "inferred",
+      endBasis: "inferred",
+      endState: "ongoing",
+    },
+  ];
+  const data = baseBatch();
+  data.organizations = [
+    { key: "o-pref", name: "山口県", type: "prefecture_representative" },
+    { key: "o-jhs", name: "山口市立大内中学校", type: "junior_high_school" },
+  ];
+  data.rows = [
+    {
+      key: "r-jhs",
+      name: "三宅悠斗",
+      organizationKey: "o-pref",
+      memberships: [{ organizationKey: "o-jhs", type: "enrolled", grade: 3, endState: "ongoing" }],
+      pbs: [],
+    },
+  ];
+  const orgRes = {
+    organizationMap: { "o-pref": "org-yamaguchi", "o-jhs": "org-ouchi" },
+    personMap: {},
+    findings: [],
+    changes: [],
+    metrics: emptyMetrics(),
+  };
+  let researchCalls = 0;
+  const res = await normalizePeople("b-stage-inv", data, ctx, orgRes, async () => {
+    researchCalls++;
+    assert.fail("stage timeline inversion must not invoke LLM research");
+  });
+  assert.equal(researchCalls, 0);
+  assert.notEqual(res.personMap["r-jhs"], "p-chuo");
+  assert.equal(res.findings.filter((f) => f.status === "unresolved").length, 0);
+  assert.ok(res.changes.some((c) => c.operation.kind === "create_person"));
+});

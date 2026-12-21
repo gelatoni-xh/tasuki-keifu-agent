@@ -489,6 +489,47 @@ export async function normalizePeople(
         );
       });
     };
+    const EDU_STAGE_RANK: Record<string, number> = {
+      junior_high_school: 1,
+      high_school: 2,
+      university: 3,
+    };
+    const incomingEduStages = new Set<number>();
+    if (resolvedOrg?.type && EDU_STAGE_RANK[resolvedOrg.type]) {
+      incomingEduStages.add(EDU_STAGE_RANK[resolvedOrg.type]);
+    }
+    for (const mh of row.memberships) {
+      if (mh.type === "staff") continue;
+      const mhOrgId = orgs.organizationMap[mh.organizationKey];
+      const mhOrgType = mhOrgId
+        ? ctx.organizations.find((o) => o.id === mhOrgId)?.type
+        : input.organizations.find((o) => o.key === mh.organizationKey)?.type;
+      if (mhOrgType && EDU_STAGE_RANK[mhOrgType]) {
+        incomingEduStages.add(EDU_STAGE_RANK[mhOrgType]);
+      }
+    }
+    const stageTimelineInversionConflict = (p: Context["people"][number]) => {
+      if (!ctx.raceDate || incomingEduStages.size === 0) return false;
+      const raceDay = ctx.raceDate.slice(0, 10);
+      const personMems = ctx.memberships.filter(
+        (m) => m.personId === p.id && m.type !== "staff",
+      );
+      for (const inRank of incomingEduStages) {
+        for (const m of personMems) {
+          const candRank = m.organizationType ? EDU_STAGE_RANK[m.organizationType] : undefined;
+          if (!candRank || candRank === inRank) continue;
+          // Incoming lower stage (e.g. JHS/HS) racing AFTER candidate already started a higher stage (HS/Univ)
+          if (inRank < candRank && !!m.startDate && m.startDate < raceDay) {
+            return true;
+          }
+          // Incoming higher stage (e.g. HS/Univ) racing BEFORE candidate even finished a lower stage (JHS/HS)
+          if (inRank > candRank && !!m.endDate && m.endDate > raceDay) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
     // Historical schools identify a person even when the current race is at university.
     const hintedOrganizations = new Set(
       [
@@ -497,7 +538,7 @@ export async function normalizePeople(
       ].filter((id): id is string => !!id),
     );
     const contradictoryCohort = (p: Context["people"][number]) => {
-      if (sameDayDifferentOrgConflict(p)) return true;
+      if (sameDayDifferentOrgConflict(p) || stageTimelineInversionConflict(p)) return true;
       const memberships = ctx.memberships.filter((m) => m.personId === p.id);
       return memberships.some((m) => {
         if (m.organizationId !== orgId || m.organizationType !== "university")
@@ -626,14 +667,16 @@ export async function normalizePeople(
       candidates.length === 1 &&
       normalizeName(candidates[0].displayNameJa) === normalizeName(row.name) &&
       (!row.birthDate || !candidates[0].birthDate || row.birthDate === candidates[0].birthDate);
-    const allCandidatesSameDayConflict =
-      candidates.length > 0 && candidates.every((p) => sameDayDifferentOrgConflict(p));
-    let confirmedDistinct = allCandidatesSameDayConflict;
+    const allCandidatesHardConflict =
+      candidates.length > 0 &&
+      candidates.every((p) => sameDayDifferentOrgConflict(p) || stageTimelineInversionConflict(p));
+    let confirmedDistinct = allCandidatesHardConflict;
     const mappedPersonObj = mapped ? ctx.people.find((p) => p.id === mapped) : undefined;
     const safeMapped =
       mapped &&
       mappedPersonObj &&
       !sameDayDifferentOrgConflict(mappedPersonObj) &&
+      !stageTimelineInversionConflict(mappedPersonObj) &&
       !conflictingActiveUniversity(mappedPersonObj)
         ? mapped
         : undefined;
@@ -671,7 +714,7 @@ export async function normalizePeople(
       mappedPersonObj.birthDate !== row.birthDate
     )
       id = undefined;
-    if (allCandidatesSameDayConflict) id = undefined;
+    if (allCandidatesHardConflict) id = undefined;
     if (forceReview.has(row.key)) id = undefined;
     if (id && nonConflictingCandidates && !forceReview.has(row.key)) {
       out.metrics.normalizationRuleMatches!.push({
