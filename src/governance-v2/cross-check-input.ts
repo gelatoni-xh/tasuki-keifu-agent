@@ -15,7 +15,7 @@ import {
   isExactPersonDisplayNameMatch,
   isFormalOrganizationType,
   isOrganizationAbbreviationRecallMatch,
-  isPersonRecallMatch,
+  createPeopleRecallFinder,
   normalizeName,
   normalizeOrganizationName,
 } from "./rules.js";
@@ -173,7 +173,8 @@ function selectFocusReferences(
 // Scope all catalog collections to `input.rows` / `input.organizations` so
 // chunked cross-check calls never duplicate the full batch catalog per chunk.
 export function buildCrossCheckInput(input: BatchInput, ctx: Context,
-  state: NormalizationState, resolution: Resolution) {
+  state: NormalizationState, resolution: Resolution,
+  recallCache?: Map<string, Context["people"]>) {
   const rowKeys = new Set(input.rows.map(r => r.key));
   const orgKeys = new Set(input.organizations.map(o => o.key));
   const requests = Object.values(state.requests).filter(r =>
@@ -291,8 +292,14 @@ export function buildCrossCheckInput(input: BatchInput, ctx: Context,
   const personById = new Map(ctx.people.map((p) => [p.id, p]));
   const citedEvidenceKeys = new Set<string>();
 
+  let findCandidates: ReturnType<typeof createPeopleRecallFinder<Context["people"][number]>> | undefined;
   const rows = input.rows.map(row => {
-    const candidates = ctx.people.filter(p => isPersonRecallMatch(row, p));
+    let candidates = recallCache?.get(row.key);
+    if (!candidates) {
+      findCandidates ??= createPeopleRecallFinder(ctx.people);
+      candidates = findCandidates(row);
+      recallCache?.set(row.key, candidates);
+    }
     candidates.forEach(p => peopleIds.add(p.id));
     const provisionalPersonId = resolution.personMap[row.key];
     const identityRule = resolution.metrics.normalizationRuleMatches?.find(m => m.subjectRef === row.key);

@@ -25,7 +25,7 @@ import {
   isKanaKanjiSubsequenceMatch,
   isOrganizationAbbreviationRecallMatch,
   isOrganizationNameCompatibleWithType,
-  isPersonRecallMatch,
+  createPeopleRecallFinder,
   isSchoolAttendanceDuplicateType,
   isStrictPersonNameMatch,
   academicWindow,
@@ -413,6 +413,7 @@ export async function normalizePeople(
       },
     };
   const stableMatches = new Map<string, string>();
+  const findCandidates = createPeopleRecallFinder(ctx.people);
   for (const row of input.rows) {
     out.metrics.ruleDecisions++;
     let sourceKey = row.sourceKey ?? `${input.raceSlug}:${row.key}`,
@@ -425,7 +426,7 @@ export async function normalizePeople(
         m.entityType === entityType &&
         m.sourceKey === sourceKey,
     )?.personId;
-    let candidates = ctx.people.filter((p) => isPersonRecallMatch(row, p));
+    let candidates = findCandidates(row);
     if (row.birthDate)
       candidates = candidates.filter(
         (p) => !p.birthDate || p.birthDate === row.birthDate,
