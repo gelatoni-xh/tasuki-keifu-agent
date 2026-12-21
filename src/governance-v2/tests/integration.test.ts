@@ -1631,3 +1631,66 @@ test("#105 BusinessWriter updates existing legacy Membership in-place and persis
     "PersonalBest.competitionName must be populated from Competition.nameJa",
   );
 });
+
+test("#137 marathon PB from single race result updates only when faster and never creates from scratch unless isDeclaredPb is true", async () => {
+  // Case 1: No existing marathon PB + single race result (isDeclaredPb omitted/false) -> must NOT create PB
+  const input1 = manifest("marathon-pb-skip-create-137", "apply");
+  input1.batches = input1.batches.slice(0, 1);
+  input1.batches[0].rows[0].pbs = [{ discipline: "marathon", mark: "2:25:10" }];
+  const taskId1 = await db.submit(input1, store);
+  const report1 = await new EventRunner(db, store, saver, {
+    writeEnabled: true,
+    researcher: async () => {
+      throw new Error("clean deterministic batch should not call LLM");
+    },
+  }).run(taskId1);
+  assert.equal(report1?.status, "completed");
+  const after1 = (
+    await pool.query(
+      `SELECT mark FROM public."PersonalBest" WHERE "personId"='p' AND discipline='marathon'`,
+    )
+  ).rows;
+  assert.equal(after1.length, 0, "single-race marathon result must not create PB when none exists");
+
+  // Case 2: No existing marathon PB + explicit PB declaration (isDeclaredPb: true) -> MUST create PB
+  const input2 = manifest("marathon-pb-declared-create-137", "apply");
+  input2.batches = input2.batches.slice(0, 1);
+  input2.batches[0].rows[0].pbs = [
+    { discipline: "marathon", mark: "2:10:00", isDeclaredPb: true },
+  ] as unknown as typeof input2.batches[0]["rows"][0]["pbs"];
+  const taskId2 = await db.submit(input2, store);
+  const report2 = await new EventRunner(db, store, saver, {
+    writeEnabled: true,
+    researcher: async () => {
+      throw new Error("clean deterministic batch should not call LLM");
+    },
+  }).run(taskId2);
+  assert.equal(report2?.status, "completed");
+  const after2 = (
+    await pool.query(
+      `SELECT mark, "markMillis" FROM public."PersonalBest" WHERE "personId"='p' AND discipline='marathon'`,
+    )
+  ).rows;
+  assert.equal(after2.length, 1);
+  assert.equal(after2[0].mark, "2:10:00");
+
+  // Case 3: Existing marathon PB (2:10:00) + faster single race result (2:07:30, isDeclaredPb omitted) -> MUST update PB
+  const input3 = manifest("marathon-pb-faster-update-137", "apply");
+  input3.batches = input3.batches.slice(0, 1);
+  input3.batches[0].rows[0].pbs = [{ discipline: "marathon", mark: "2:07:30" }];
+  const taskId3 = await db.submit(input3, store);
+  const report3 = await new EventRunner(db, store, saver, {
+    writeEnabled: true,
+    researcher: async () => {
+      throw new Error("clean deterministic batch should not call LLM");
+    },
+  }).run(taskId3);
+  assert.equal(report3?.status, "completed");
+  const after3 = (
+    await pool.query(
+      `SELECT mark, "markMillis" FROM public."PersonalBest" WHERE "personId"='p' AND discipline='marathon'`,
+    )
+  ).rows;
+  assert.equal(after3.length, 1);
+  assert.equal(after3[0].mark, "2:07:30");
+});
