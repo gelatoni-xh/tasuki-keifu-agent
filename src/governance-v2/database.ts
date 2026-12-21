@@ -6,7 +6,7 @@ import {
   expectedOrganizationTypesForCompetition,
   fingerprint,
   hasForeignNameScript,
-  isPersonRecallMatch,
+  createPersonRecallMatcher,
   KANJI_VARIANT_FROM,
   KANJI_VARIANT_TO,
   normalizeName,
@@ -434,6 +434,7 @@ export class GovernanceDB {
           .map((m) => m.personId)
           .filter((id): id is string => !!id),
       );
+      const matchesPersonRecall = createPersonRecallMatcher(input.rows);
       const people: Person[] = peopleRows
         .map((p) => ({
           ...p,
@@ -444,11 +445,7 @@ export class GovernanceDB {
           updatedAt: iso(p.updatedAt),
           birthDate: date(p.birthDate),
         }))
-        .filter(
-          (p) =>
-            mappedPersonIds.has(p.id) ||
-            input.rows.some((r) => isPersonRecallMatch(r, p)),
-        );
+        .filter((p) => mappedPersonIds.has(p.id) || matchesPersonRecall(p));
       // Only explicitly recorded association evidence can date the existing value.
       // A profile update, source access time, or unrelated race result is not evidence.
       const associationRefs = (await c.query(`SELECT "personId","sourceId",metadata->'registeredAssociation' AS evidence

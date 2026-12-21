@@ -360,10 +360,7 @@ function foreignTokenCompatible(a: string, b: string): boolean {
   return false;
 }
 
-// 仅用于候选召回：匹配外文名片假名↔拉丁文与倒序姓名（如 Alexander MUTISO ↔ アレクサンダー・ムティソ、ガユ・サミュエル ↔ サミュエル・ガユ）。
-export function isForeignNameMatch(a: string, b: string): boolean {
-  const ta = foreignNameTokens(a);
-  const tb = foreignNameTokens(b);
+function isForeignTokensMatch(ta: readonly string[], tb: readonly string[]): boolean {
   if (!ta.length || !tb.length) return false;
   const shorter = ta.length <= tb.length ? ta : tb;
   const longer = ta.length <= tb.length ? tb : ta;
@@ -379,6 +376,11 @@ export function isForeignNameMatch(a: string, b: string): boolean {
     return false;
   }
   return shorter[0].length >= 5 && longer.includes(shorter[0]);
+}
+
+// 仅用于候选召回：匹配外文名片假名↔拉丁文与倒序姓名（如 Alexander MUTISO ↔ アレクサンダー・ムティソ、ガユ・サミュエル ↔ サミュエル・ガユ）。
+export function isForeignNameMatch(a: string, b: string): boolean {
+  return isForeignTokensMatch(foreignNameTokens(a), foreignNameTokens(b));
 }
 
 const PURE_KANJI_NAME = /^[\p{Script=Han}々ヶ]+$/u;
@@ -474,6 +476,125 @@ export function isPersonRecallMatch(
   }
   if (isKanaKanjiSubsequenceMatch(row, person)) return true;
   return false;
+}
+
+/**
+ * Pre-indexed batch matcher semantically equivalent to `rows.some(r => isPersonRecallMatch(r, person))`.
+ * Avoids O(people × rows) repeated string normalization, foreign-name tokenization, and edit-distance scans.
+ */
+export function createPersonRecallMatcher(
+  rows: ReadonlyArray<{ name: string; kana?: string; roman?: string }>,
+): (person: { displayNameJa: string; displayNameKana?: string | null; aliases?: string[] }) => boolean {
+  const exactNormNames = new Set<string>();
+  const kanjiByAffix = new Map<string, Set<string>>();
+  const rowsByKana = new Map<string, string[]>();
+  const foreignTokenLists: string[][] = [];
+  const foreignTokenSeen = new Set<string>();
+
+  const addAffix = (affix: string, normKanji: string) => {
+    let set = kanjiByAffix.get(affix);
+    if (!set) {
+      set = new Set();
+      kanjiByAffix.set(affix, set);
+    }
+    set.add(normKanji);
+  };
+
+  for (const row of rows) {
+    const rowNames = [row.name, row.kana, row.roman].filter((v): v is string => !!v);
+    for (const v of rowNames) {
+      const sv = normalizeSearchName(v);
+      if (sv) {
+        exactNormNames.add(sv);
+        if (PURE_KANJI_NAME.test(sv)) {
+          const chars = [...sv];
+          if (chars.length >= 3) {
+            addAffix(`p:${chars.slice(0, 2).join("")}`, sv);
+            addAffix(`s:${chars.slice(-2).join("")}`, sv);
+          }
+        }
+      }
+      const ft = foreignNameTokens(v);
+      if (ft.length) {
+        const key = ft.join("\u0000");
+        if (!foreignTokenSeen.has(key)) {
+          foreignTokenSeen.add(key);
+          foreignTokenLists.push(ft);
+        }
+      }
+    }
+    if (row.kana) {
+      const rk = normalizeKanaForSubsequence(row.kana);
+      if (rk.length >= 3) {
+        const rj = normalizeSearchName(row.name);
+        const list = rowsByKana.get(rk);
+        if (list) list.push(rj);
+        else rowsByKana.set(rk, [rj]);
+      }
+    }
+  }
+
+  return (person) => {
+    const personNames = new Set(
+      [person.displayNameJa, person.displayNameKana, ...(person.aliases ?? [])]
+        .filter((n): n is string => !!n),
+    );
+    const personForeignTokens: string[][] = [];
+    for (const n of personNames) {
+      const sn = normalizeSearchName(n);
+      if (sn && exactNormNames.has(sn)) return true;
+      if (sn && PURE_KANJI_NAME.test(sn)) {
+        const chars = [...sn];
+        if (chars.length >= 3) {
+          const pCandidates = kanjiByAffix.get(`p:${chars.slice(0, 2).join("")}`);
+          if (pCandidates) {
+            for (const cand of pCandidates) {
+              if (cand === sn) continue;
+              const minLen = Math.min(chars.length, [...cand].length);
+              const maxLen = Math.max(chars.length, [...cand].length);
+              if (maxLen >= 4 && (minLen > 3 || chars[0] === [...cand][0]) && editDistanceAtMostOne(cand, sn)) {
+                return true;
+              }
+            }
+          }
+          const sCandidates = kanjiByAffix.get(`s:${chars.slice(-2).join("")}`);
+          if (sCandidates) {
+            for (const cand of sCandidates) {
+              if (cand === sn || pCandidates?.has(cand)) continue;
+              const minLen = Math.min(chars.length, [...cand].length);
+              const maxLen = Math.max(chars.length, [...cand].length);
+              if (maxLen >= 4 && (minLen > 3 || chars[0] === [...cand][0]) && editDistanceAtMostOne(cand, sn)) {
+                return true;
+              }
+            }
+          }
+        }
+      }
+      if (foreignTokenLists.length) {
+        const ft = foreignNameTokens(n);
+        if (ft.length) personForeignTokens.push(ft);
+      }
+    }
+    if (personForeignTokens.length) {
+      for (const pt of personForeignTokens) {
+        for (const rt of foreignTokenLists) {
+          if (isForeignTokensMatch(rt, pt)) return true;
+        }
+      }
+    }
+    if (person.displayNameKana && rowsByKana.size) {
+      const pk = normalizeKanaForSubsequence(person.displayNameKana);
+      const rjList = rowsByKana.get(pk);
+      if (rjList) {
+        const pj = normalizeSearchName(person.displayNameJa);
+        for (const rj of rjList) {
+          const diff = pj.length - rj.length;
+          if (diff >= 1 && diff <= 2 && isStrictSubsequence(rj, pj)) return true;
+        }
+      }
+    }
+    return false;
+  };
 }
 export function markMillis(raw: string): number | null {
   const s = raw.normalize("NFKC").trim();

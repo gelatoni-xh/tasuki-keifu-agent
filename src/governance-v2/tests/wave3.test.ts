@@ -1870,3 +1870,38 @@ test("chunkBatchRequests skips person history scans for organization_identity an
   assert.equal(chunks.reduce((sum, c) => sum + c.length, 0), 100);
   assert.ok(elapsedMs < 1000, `chunkBatchRequests took ${elapsedMs}ms, expected < 1000ms`);
 });
+
+test("createPersonRecallMatcher matches isPersonRecallMatch identically and runs fast at scale", async () => {
+  const { createPersonRecallMatcher, isPersonRecallMatch } = await import("../rules.js");
+  const rows = [
+    { name: "西山雄介", roman: "NISHIYAMA Yusuke" },
+    { name: "バイエリン・イエグゾー", roman: "YEGZAW Bayelign Teshager" },
+    { name: "吉田悠騎", kana: "ヨシダユウキ" },
+    { name: "橋壱星", kana: "タカハシイッセイ" },
+    ...Array.from({ length: 180 }, (_, i) => ({
+      name: `選手${i}太郎`,
+      roman: `SENSHU${i} Taro`,
+    })),
+  ];
+  const people = [
+    { displayNameJa: "西山雄介", displayNameKana: "ニシヤマユウスケ", aliases: ["NISHIYAMA Yusuke"] },
+    { displayNameJa: "バイエリン・イエグゾー", displayNameKana: null, aliases: ["Bayelign Yegzaw"] },
+    { displayNameJa: "吉田悠基", displayNameKana: "ヨシダユウキ", aliases: [] },
+    { displayNameJa: "髙橋壱星", displayNameKana: "タカハシイッセイ", aliases: [] },
+    ...Array.from({ length: 2000 }, (_, i) => ({
+      displayNameJa: `無関係選手${i}`,
+      displayNameKana: `ムカンケイセンシュ${i}`,
+      aliases: [`MUKANKEI${i} Hanako`],
+    })),
+  ];
+  const matcher = createPersonRecallMatcher(rows);
+  const started = Date.now();
+  const fastMatches = people.map((p) => matcher(p));
+  const elapsedMs = Date.now() - started;
+  // Verify exact parity on the first 20 people (4 positive + 16 negative).
+  for (let i = 0; i < 20; i++) {
+    assert.equal(fastMatches[i], rows.some((r) => isPersonRecallMatch(r, people[i])), `parity mismatch at ${i}`);
+  }
+  assert.deepEqual(fastMatches.slice(0, 4), [true, true, true, true]);
+  assert.ok(elapsedMs < 1500, `createPersonRecallMatcher took ${elapsedMs}ms for 2004×184, expected < 1500ms`);
+});
