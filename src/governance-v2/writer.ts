@@ -540,9 +540,29 @@ export class BusinessWriter {
         const teamNotes =
           t.leg === undefined
             ? (t.notes ?? null)
-            : t.notes && /\bOP\b|オープン/u.test(t.notes)
+            : t.notes && /\b(?:OP|DNF|DQ)\b|オープン|途中棄権|棄権|失格/u.test(t.notes)
               ? t.notes
               : null;
+        if (orgId && squadLabel) {
+          const legacyEmpty = await c.query(
+            'SELECT id, "finalMark" FROM public."TeamCompetitionResult" WHERE "competitionEditionId"=$1 AND "organizationId"=$2 AND "squadLabel"=\'\' LIMIT 1',
+            [plan.editionId, orgId],
+          );
+          const alreadyHasSquad = await c.query(
+            'SELECT 1 FROM public."TeamCompetitionResult" WHERE "competitionEditionId"=$1 AND "organizationId"=$2 AND "squadLabel"=$3 LIMIT 1',
+            [plan.editionId, orgId, squadLabel],
+          );
+          if (
+            legacyEmpty.rows.length > 0 &&
+            alreadyHasSquad.rows.length === 0 &&
+            (squadLabel === "A" || (t.finalMark && legacyEmpty.rows[0].finalMark === t.finalMark))
+          ) {
+            await c.query(
+              'UPDATE public."TeamCompetitionResult" SET "squadLabel"=$1, "updatedAt"=clock_timestamp() WHERE id=$2',
+              [squadLabel, legacyEmpty.rows[0].id],
+            );
+          }
+        }
         entityId = orgId
           ? squadLabel
             ? stableId("team", plan.editionId, orgId, squadLabel)
