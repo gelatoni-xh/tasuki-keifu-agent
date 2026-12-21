@@ -1612,6 +1612,9 @@ export function verifyFacts(
         continue;
       }
       if (existing && mark >= existing.markMillis!) continue;
+      // マラソンは単発のレース完走だけでは自己ベストか判定できないため、
+      // 明示的な PB 宣言（isDeclaredPb: true）でない限り「既存 PB があり、今回がより速い場合のみ更新」に限定する。
+      if (pb.discipline === "marathon" && !existing && !pb.isDeclaredPb) continue;
       if (source.reliability < 3) {
         out.findings.push(unresolved(
           `person_fact_evidence:${key}:${row.key}`,
