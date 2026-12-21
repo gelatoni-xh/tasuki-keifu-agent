@@ -46,6 +46,8 @@ export const normalizeOrganizationName = (s: string) =>
   normalizeSearchName(s)
     .replace(/高等学校$/u, "高")
     .replace(/高校$/u, "高")
+    .replace(/中学校$/u, "中")
+    .replace(/中学$/u, "中")
     .replace(/大学$/u, "大")
     .replace(/付属/gu, "附属");
 
