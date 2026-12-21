@@ -64,11 +64,13 @@ export function chunkBatchRequests(
 ): ResearchRequest[][] {
   const maxItems = Math.max(1, limits.maxItems ?? MAX_BATCH_LLM_ITEMS);
   const maxBytes = Math.max(4_096, limits.maxBytes ?? MAX_BATCH_LLM_BYTES);
+  const preparedItems = itemsFor(requests, ctx);
   const chunks: ResearchRequest[][] = [];
   let current: ResearchRequest[] = [];
   let currentBytes = 0;
-  for (const r of requests) {
-    const itemBytes = Buffer.byteLength(JSON.stringify(itemsFor([r], ctx)[0]), "utf8");
+  for (let i = 0; i < requests.length; i++) {
+    const r = requests[i];
+    const itemBytes = Buffer.byteLength(JSON.stringify(preparedItems[i]), "utf8");
     if (current.length > 0 && (current.length >= maxItems || currentBytes + itemBytes > maxBytes)) {
       chunks.push(current);
       current = [];
@@ -434,20 +436,56 @@ export function boundOrganizationResearchRequest(
   return best ?? buildPruned(1);
 }
 
+function indexByPersonId<T extends { personId: string }>(items: readonly T[] | undefined): Map<string, T[]> {
+  const map = new Map<string, T[]>();
+  if (!items?.length) return map;
+  for (const item of items) {
+    const list = map.get(item.personId);
+    if (list) list.push(item);
+    else map.set(item.personId, [item]);
+  }
+  return map;
+}
+
 function itemsFor(requests: ResearchRequest[], ctx: Context) {
-  return requests.map(r => ({
-    itemKey: keyOf(r), allowedIds: r.allowedIds,
-    context: compactRequestContextForLlm(r),
-    // Catalog keys are record IDs scoped to the item; the final sentinel exposes truncation.
-    evidence: [
-      { key: `source:${r.subjectRef}`, kind: "source", value: r.providedEvidence ?? [] },
-      ...ctx.historicalResults?.filter(h => r.allowedIds.includes(h.personId)).map(h => ({ key: `result:${h.id}`, kind: "historical_result", value: compactHistoricalResultForLlm(h, true) })) ?? [],
-      ...ctx.historicalReferences?.filter(h => r.allowedIds.includes(h.personId)).map(h => ({ key: `reference:${h.id}`, kind: "source_reference", value: compactHistoricalReferenceForLlm(h) })) ?? [],
-      ...ctx.memberships.filter(m => r.allowedIds.includes(m.personId)).map(m => ({ key: `membership:${m.id}`, kind: "membership", value: compactMembershipForLlm(m) })),
-    ],
-    historyLimitPerPerson: 10,
-    historyMayBeTruncated: r.allowedIds.some(id => (ctx.historicalResults?.filter(h => h.personId === id).length ?? 0) > 10 || (ctx.historicalReferences?.filter(h => h.personId === id).length ?? 0) > 10),
-  }));
+  const needsPersonHistory = requests.some(r => r.kind === "person_identity");
+  const resultsByPerson = needsPersonHistory ? indexByPersonId(ctx.historicalResults) : undefined;
+  const refsByPerson = needsPersonHistory ? indexByPersonId(ctx.historicalReferences) : undefined;
+  const membershipsByPerson = needsPersonHistory ? indexByPersonId(ctx.memberships) : undefined;
+
+  return requests.map(r => {
+    const baseEvidence = [{ key: `source:${r.subjectRef}`, kind: "source", value: r.providedEvidence ?? [] }];
+    if (r.kind !== "person_identity") {
+      return {
+        itemKey: keyOf(r),
+        allowedIds: r.allowedIds,
+        context: compactRequestContextForLlm(r),
+        evidence: baseEvidence,
+        historyLimitPerPerson: 10,
+        historyMayBeTruncated: false,
+      };
+    }
+    const uniqueIds = [...new Set(r.allowedIds)];
+    const historicalResults = uniqueIds.flatMap(id => resultsByPerson?.get(id) ?? []);
+    const historicalRefs = uniqueIds.flatMap(id => refsByPerson?.get(id) ?? []);
+    const memberships = uniqueIds.flatMap(id => membershipsByPerson?.get(id) ?? []);
+    return {
+      itemKey: keyOf(r),
+      allowedIds: r.allowedIds,
+      context: compactRequestContextForLlm(r),
+      // Catalog keys are record IDs scoped to the item; the final sentinel exposes truncation.
+      evidence: [
+        ...baseEvidence,
+        ...historicalResults.map(h => ({ key: `result:${h.id}`, kind: "historical_result", value: compactHistoricalResultForLlm(h, true) })),
+        ...historicalRefs.map(h => ({ key: `reference:${h.id}`, kind: "source_reference", value: compactHistoricalReferenceForLlm(h) })),
+        ...memberships.map(m => ({ key: `membership:${m.id}`, kind: "membership", value: compactMembershipForLlm(m) })),
+      ],
+      historyLimitPerPerson: 10,
+      historyMayBeTruncated: uniqueIds.some(
+        id => (resultsByPerson?.get(id)?.length ?? 0) > 10 || (refsByPerson?.get(id)?.length ?? 0) > 10,
+      ),
+    };
+  });
 }
 function stage(metrics: Metrics, name: string, inputCount: number, resolvedCount: number, started: number) {
   metrics.durationMs += Date.now() - started;
