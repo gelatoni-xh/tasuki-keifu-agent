@@ -1679,10 +1679,22 @@ export function buildPlan(
     .filter((id): id is string => !!id));
   const isBlockedTempPerson = (id: string) =>
     blockedTemporaryIds.has(id) && !confirmedPersonIds.has(id);
+  const normalizationFindings: Finding[] = [...res.findings];
+  if (input.unitType === "leg" && input.teams.length > 0 && identityBlockedRows.size > 0) {
+    normalizationFindings.push({
+      key: `ekiden-leg-gap:${input.unitKey}`,
+      subjectRef: input.unitKey,
+      code: "ekiden_leg_result_gap_from_blocked_identity",
+      severity: "warning",
+      status: "unresolved",
+      reason: `Ekiden leg ${input.unitKey} has ${identityBlockedRows.size} identity-blocked row(s); RaceResult count (${input.rows.length - identityBlockedRows.size}) temporarily trails TeamCompetitionResult count (${input.teams.length}) until resolved.`,
+      evidence: [],
+    });
+  }
   const normalization: AgentResult = {
     agentKey: "normalization",
     skipped: false,
-    findings: res.findings,
+    findings: normalizationFindings,
     changes: res.changes,
     metrics: res.metrics,
   };

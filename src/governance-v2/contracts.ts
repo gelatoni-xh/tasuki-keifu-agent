@@ -249,6 +249,83 @@ export const batchInputSchema = z
           code: "custom",
           message: `Unknown team: ${team.organizationKey}`,
         });
+
+    // Reject duplicate (organizationKey, squadLabel, leg) entries and enforce explicit squadLabels for multi-squad teams.
+    const teamEntryKeys = new Set<string>();
+    const teamsByOrgLeg = new Map<string, Array<{ squadLabel: string }>>();
+    for (const team of batch.teams) {
+      const label = team.squadLabel?.trim() ?? "";
+      const legKey = team.leg ?? "overall";
+      const entryKey = `${team.organizationKey}::${label}::${legKey}`;
+      if (teamEntryKeys.has(entryKey)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["teams"],
+          message: `Duplicate team entry for organizationKey="${team.organizationKey}" squadLabel="${label}" leg="${legKey}"`,
+        });
+      }
+      teamEntryKeys.add(entryKey);
+      const groupKey = `${team.organizationKey}::${legKey}`;
+      const list = teamsByOrgLeg.get(groupKey) ?? [];
+      list.push({ squadLabel: label });
+      teamsByOrgLeg.set(groupKey, list);
+    }
+    for (const [groupKey, list] of teamsByOrgLeg) {
+      if (list.length > 1 && list.some((item) => !item.squadLabel)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["teams"],
+          message: `Multi-squad team entries require non-empty squadLabel for every squad (${groupKey})`,
+        });
+      }
+    }
+
+    // For ekiden leg batches that carry team standings, enforce 1:1 parity between rows and teams (including DNF/OP/multi-squad).
+    if (batch.unitType === "leg" && batch.teams.length > 0) {
+      if (batch.rows.length !== batch.teams.length) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["teams"],
+          message: `Ekiden leg batch must have equal rows (${batch.rows.length}) and teams (${batch.teams.length}) counts; include DNF/OP rows and teams`,
+        });
+      }
+      const rowOrgCounts = new Map<string, number>();
+      for (const row of batch.rows) {
+        if (row.organizationKey) {
+          rowOrgCounts.set(row.organizationKey, (rowOrgCounts.get(row.organizationKey) ?? 0) + 1);
+        }
+      }
+      const teamOrgCounts = new Map<string, number>();
+      for (const team of batch.teams) {
+        teamOrgCounts.set(team.organizationKey, (teamOrgCounts.get(team.organizationKey) ?? 0) + 1);
+      }
+      for (const [orgKey, rowCount] of rowOrgCounts) {
+        const teamCount = teamOrgCounts.get(orgKey) ?? 0;
+        if (rowCount !== teamCount) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["teams"],
+            message: `Ekiden leg org count mismatch for "${orgKey}": rows=${rowCount}, teams=${teamCount} (use squadLabel for A/B teams)`,
+          });
+        }
+      }
+    }
+
+    // Reject formal school/corporate organization names that embed an A/B/C squad suffix instead of using team.squadLabel.
+    const formalOrgTypes = new Set(["university", "high_school", "junior_high_school", "corporate_team"]);
+    for (const org of batch.organizations) {
+      if (!formalOrgTypes.has(org.type)) continue;
+      if (
+        /(?:大学|高校|高等学校|中学校|中学)[\s・]?[A-EＡ-Ｅ]$/u.test(org.name) ||
+        /[ぁ-んァ-ヶ一-龯](?:[\s・]+[A-EＡ-Ｅ]|[A-EＡ-Ｅ]チーム)$/u.test(org.name)
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["organizations"],
+          message: `Organization name "${org.name}" embeds a squad suffix; normalize the base organization name and set team.squadLabel instead`,
+        });
+      }
+    }
   });
 export const manifestSchema = z
   .object({

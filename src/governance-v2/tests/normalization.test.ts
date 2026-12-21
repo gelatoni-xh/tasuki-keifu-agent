@@ -6,7 +6,7 @@ import type { PoolClient } from "pg";
 import { MemorySaver } from "@langchain/langgraph";
 import { normalizePeople, governMemberships, buildPlan } from "../agents.js";
 import { buildBatchGraph } from "../graph.js";
-import { manifestSchema, CONTRACT_VERSION, emptyMetrics, type Change, type Context } from "../contracts.js";
+import { batchInputSchema, manifestSchema, CONTRACT_VERSION, emptyMetrics, type Change, type Context } from "../contracts.js";
 import type { Researcher, ResearchRequest } from "../research.js";
 
 function input() {
@@ -877,4 +877,143 @@ test("student_union_select organizations stay snapshot-only without creating Org
   assert.equal(teamChanges.length, 1);
   assert.equal(teamChanges[0].operation.kind === "team_result" ? teamChanges[0].operation.organizationId : "bad", null);
   assert.equal(teamChanges[0].operation.kind === "team_result" ? teamChanges[0].operation.teamNameSnapshot : null, "関東学生連合");
+});
+
+test("batchInputSchema enforces ekiden leg row/team parity, multi-squad squadLabel, and clean base org names", () => {
+  const baseOrg = { key: "o", name: "日本文理大学", type: "university" as const };
+  const baseRow = (key: string, name: string) => ({ key, name, organizationKey: "o", memberships: [], pbs: [] });
+  const baseTeam = (squadLabel?: string) => ({
+    organizationKey: "o",
+    ...(squadLabel !== undefined ? { squadLabel } : {}),
+    finalRank: 1,
+    finalMark: "2:03:41",
+    leg: 1,
+    cumulativeRank: 1,
+    cumulativeMark: "29:32",
+  });
+
+  // Valid multi-squad leg batch (2 rows, 2 teams with distinct squadLabels)
+  assert.doesNotThrow(() =>
+    batchInputSchema.parse({
+      unitType: "leg",
+      unitKey: "1",
+      sequence: 0,
+      sourceId: "s",
+      raceSlug: "r",
+      organizations: [baseOrg],
+      rows: [baseRow("r1", "山田太郎"), baseRow("r2", "佐藤次郎")],
+      teams: [baseTeam("A"), baseTeam("B")],
+    }),
+  );
+
+  // Rejects mismatched rows vs teams count on ekiden leg
+  assert.throws(
+    () =>
+      batchInputSchema.parse({
+        unitType: "leg",
+        unitKey: "1",
+        sequence: 0,
+        sourceId: "s",
+        raceSlug: "r",
+        organizations: [baseOrg],
+        rows: [baseRow("r1", "山田太郎"), baseRow("r2", "佐藤次郎")],
+        teams: [baseTeam("A")],
+      }),
+    /equal rows \(2\) and teams \(1\)/,
+  );
+
+  // Rejects multi-squad where one entry omits squadLabel
+  assert.throws(
+    () =>
+      batchInputSchema.parse({
+        unitType: "leg",
+        unitKey: "1",
+        sequence: 0,
+        sourceId: "s",
+        raceSlug: "r",
+        organizations: [baseOrg],
+        rows: [baseRow("r1", "山田太郎"), baseRow("r2", "佐藤次郎")],
+        teams: [baseTeam(""), baseTeam("B")],
+      }),
+    /non-empty squadLabel/,
+  );
+
+  // Rejects formal organization name embedding A/B suffix
+  assert.throws(
+    () =>
+      batchInputSchema.parse({
+        unitType: "leg",
+        unitKey: "1",
+        sequence: 0,
+        sourceId: "s",
+        raceSlug: "r",
+        organizations: [{ key: "o", name: "日本文理大学B", type: "university" }],
+        rows: [baseRow("r1", "山田太郎")],
+        teams: [baseTeam()],
+      }),
+    /embeds a squad suffix/,
+  );
+});
+
+test("writer preserves DNF team notes on leg batches and upgrades legacy empty squadLabel to A without duplicating", async () => {
+  const calls: Array<{ sql: string; params?: unknown[] }> = [];
+  const client = {
+    query: async (sql: string, params?: unknown[]) => {
+      calls.push({ sql, params });
+      if (sql.includes('WHERE "competitionEditionId"=$1 AND "organizationId"=$2 AND "squadLabel"=\'\'')) {
+        return { rows: [{ id: "legacy-team-id", finalMark: "3:53:54" }] };
+      }
+      if (sql.includes('WHERE "competitionEditionId"=$1 AND "organizationId"=$2 AND "squadLabel"=$3')) {
+        return { rows: [] };
+      }
+      if (sql.startsWith('INSERT INTO public."TeamCompetitionResult"')) {
+        return { rows: [{ id: "legacy-team-id" }] };
+      }
+      return { rows: [] };
+    },
+  } as unknown as PoolClient;
+  const changeItem: Change = {
+    key: "team:o:A:1",
+    operation: {
+      kind: "team_result",
+      organizationId: "org1",
+      teamNameSnapshot: null,
+      team: {
+        organizationKey: "o",
+        squadLabel: "A",
+        finalRank: null,
+        finalMark: "3:53:54",
+        leg: 1,
+        cumulativeRank: null,
+        cumulativeMark: "29:10",
+        notes: "DNF",
+      },
+    },
+    reason: "test",
+    evidence: [],
+    agentKey: "import",
+    idempotencyKey: "k1",
+    expectedVersions: {},
+  };
+  const plan = {
+    batchId: "b1",
+    raceId: "r1",
+    sourceId: "s1",
+    editionId: "e1",
+    mode: "apply" as const,
+    agents: [],
+    findings: [],
+    metrics: emptyMetrics(),
+    summary: {},
+    changes: [changeItem],
+  };
+  const writer = new BusinessWriter({} as GovernanceDB, true);
+  await writer["execute"](client, plan, changeItem);
+  const upgradeUpdate = calls.find((c) => c.sql.startsWith('UPDATE public."TeamCompetitionResult" SET "squadLabel"=$1'));
+  assert.ok(upgradeUpdate, "should upgrade legacy empty squadLabel row in place");
+  assert.deepEqual(upgradeUpdate.params, ["A", "legacy-team-id"]);
+
+  const teamInsert = calls.find((c) => c.sql.startsWith('INSERT INTO public."TeamCompetitionResult"'));
+  assert.ok(teamInsert);
+  assert.equal(teamInsert.params?.[7], "DNF");
 });
