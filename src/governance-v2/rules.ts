@@ -596,6 +596,142 @@ export function createPersonRecallMatcher(
     return false;
   };
 }
+
+/**
+ * Pre-indexed candidate finder semantically equivalent to `people.filter(p => isPersonRecallMatch(row, p))`.
+ * Preserves the exact order of `people` while avoiding repeated string normalization and foreign tokenization.
+ */
+export function createPeopleRecallFinder<
+  P extends { displayNameJa: string; displayNameKana?: string | null; aliases?: string[] },
+>(people: readonly P[]): (row: { name: string; kana?: string; roman?: string }) => P[] {
+  const byExact = new Map<string, number[]>();
+  const byKanjiAffix = new Map<string, Array<{ idx: number; norm: string; len: number; first: string }>>();
+  const byKana = new Map<string, Array<{ idx: number; normJa: string }>>();
+  const foreignEntries: Array<{ idx: number; tokenLists: string[][] }> = [];
+
+  const pushMap = <K, V>(map: Map<K, V[]>, key: K, val: V) => {
+    const list = map.get(key);
+    if (list) list.push(val);
+    else map.set(key, [val]);
+  };
+
+  for (let idx = 0; idx < people.length; idx++) {
+    const person = people[idx];
+    const personNames = new Set(
+      [person.displayNameJa, person.displayNameKana, ...(person.aliases ?? [])]
+        .filter((n): n is string => !!n),
+    );
+    const seenExact = new Set<string>();
+    const seenAffix = new Set<string>();
+    const pTokenLists: string[][] = [];
+    const seenTokens = new Set<string>();
+
+    for (const n of personNames) {
+      const sn = normalizeSearchName(n);
+      if (sn && !seenExact.has(sn)) {
+        seenExact.add(sn);
+        pushMap(byExact, sn, idx);
+        if (PURE_KANJI_NAME.test(sn)) {
+          const chars = [...sn];
+          if (chars.length >= 3) {
+            const entry = { idx, norm: sn, len: chars.length, first: chars[0] };
+            const pKey = `p:${chars.slice(0, 2).join("")}`;
+            const sKey = `s:${chars.slice(-2).join("")}`;
+            if (!seenAffix.has(`${pKey}:${sn}`)) {
+              seenAffix.add(`${pKey}:${sn}`);
+              pushMap(byKanjiAffix, pKey, entry);
+            }
+            if (!seenAffix.has(`${sKey}:${sn}`)) {
+              seenAffix.add(`${sKey}:${sn}`);
+              pushMap(byKanjiAffix, sKey, entry);
+            }
+          }
+        }
+      }
+      const ft = foreignNameTokens(n);
+      if (ft.length) {
+        const key = ft.join("\u0000");
+        if (!seenTokens.has(key)) {
+          seenTokens.add(key);
+          pTokenLists.push(ft);
+        }
+      }
+    }
+    if (pTokenLists.length) {
+      foreignEntries.push({ idx, tokenLists: pTokenLists });
+    }
+    if (person.displayNameKana) {
+      const pk = normalizeKanaForSubsequence(person.displayNameKana);
+      if (pk.length >= 3) {
+        pushMap(byKana, pk, { idx, normJa: normalizeSearchName(person.displayNameJa) });
+      }
+    }
+  }
+
+  return (row) => {
+    const matched = new Set<number>();
+    const rowNames = [row.name, row.kana, row.roman].filter((v): v is string => !!v);
+    const rTokenLists: string[][] = [];
+    for (const v of rowNames) {
+      const sv = normalizeSearchName(v);
+      if (sv) {
+        const exactHits = byExact.get(sv);
+        if (exactHits) for (const idx of exactHits) matched.add(idx);
+        if (PURE_KANJI_NAME.test(sv)) {
+          const chars = [...sv];
+          if (chars.length >= 3) {
+            const rLen = chars.length;
+            const rFirst = chars[0];
+            for (const affix of [`p:${chars.slice(0, 2).join("")}`, `s:${chars.slice(-2).join("")}`]) {
+              const cands = byKanjiAffix.get(affix);
+              if (!cands) continue;
+              for (const c of cands) {
+                if (matched.has(c.idx) || c.norm === sv) continue;
+                const minLen = Math.min(rLen, c.len);
+                const maxLen = Math.max(rLen, c.len);
+                if (maxLen >= 4 && (minLen > 3 || rFirst === c.first) && editDistanceAtMostOne(sv, c.norm)) {
+                  matched.add(c.idx);
+                }
+              }
+            }
+          }
+        }
+      }
+      const ft = foreignNameTokens(v);
+      if (ft.length) rTokenLists.push(ft);
+    }
+    if (rTokenLists.length) {
+      for (const entry of foreignEntries) {
+        if (matched.has(entry.idx)) continue;
+        outer: for (const rt of rTokenLists) {
+          for (const pt of entry.tokenLists) {
+            if (isForeignTokensMatch(rt, pt)) {
+              matched.add(entry.idx);
+              break outer;
+            }
+          }
+        }
+      }
+    }
+    if (row.kana && byKana.size) {
+      const rk = normalizeKanaForSubsequence(row.kana);
+      const cands = byKana.get(rk);
+      if (cands) {
+        const rj = normalizeSearchName(row.name);
+        for (const c of cands) {
+          if (matched.has(c.idx)) continue;
+          const diff = c.normJa.length - rj.length;
+          if (diff >= 1 && diff <= 2 && isStrictSubsequence(rj, c.normJa)) {
+            matched.add(c.idx);
+          }
+        }
+      }
+    }
+    if (!matched.size) return [];
+    const sorted = [...matched].sort((a, b) => a - b);
+    return sorted.map((idx) => people[idx]);
+  };
+}
 export function markMillis(raw: string): number | null {
   const s = raw.normalize("NFKC").trim();
   if (!/^\d+(?::[0-5]\d){0,2}(?:\.\d{1,3})?$/.test(s)) return null;

@@ -92,7 +92,8 @@ export function chunkCrossCheckBatchInputs(
 ): BatchInput[] {
   const maxRows = Math.max(1, limits.maxRows ?? MAX_CROSS_CHECK_ROWS);
   const maxBytes = Math.max(4_096, limits.maxBytes ?? MAX_BATCH_LLM_BYTES);
-  const fullContext = buildCrossCheckInput(input, ctx, state, resolution);
+  const recallCache = new Map<string, Context["people"]>();
+  const fullContext = buildCrossCheckInput(input, ctx, state, resolution, recallCache);
   if (
     input.rows.length <= maxRows &&
     Buffer.byteLength(JSON.stringify(fullContext), "utf8") <= maxBytes
@@ -139,12 +140,18 @@ export function chunkCrossCheckBatchInputs(
   for (const group of groups) {
     const candidateRows = [...accRows, ...group.rows];
     const candidateOrgKeys = new Set([...accOrgKeys, ...group.orgKeys]);
+    if (accRows.length > 0 && candidateRows.length > maxRows) {
+      chunks.push(makeChunk(accRows, accOrgKeys, chunks.length === 0));
+      accRows = [...group.rows];
+      accOrgKeys = new Set(group.orgKeys);
+      continue;
+    }
     const candidateInput = makeChunk(candidateRows, candidateOrgKeys, chunks.length === 0);
     const candidateBytes = Buffer.byteLength(
-      JSON.stringify(buildCrossCheckInput(candidateInput, ctx, state, resolution)),
+      JSON.stringify(buildCrossCheckInput(candidateInput, ctx, state, resolution, recallCache)),
       "utf8",
     );
-    if (accRows.length > 0 && (candidateRows.length > maxRows || candidateBytes > maxBytes)) {
+    if (accRows.length > 0 && candidateBytes > maxBytes) {
       chunks.push(makeChunk(accRows, accOrgKeys, chunks.length === 0));
       accRows = [...group.rows];
       accOrgKeys = new Set(group.orgKeys);
