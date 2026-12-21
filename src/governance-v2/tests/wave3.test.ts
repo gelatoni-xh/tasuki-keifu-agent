@@ -1841,3 +1841,32 @@ test("educational stage timeline inversion deterministically separates junior hi
   assert.equal(res.findings.filter((f) => f.status === "unresolved").length, 0);
   assert.ok(res.changes.some((c) => c.operation.kind === "create_person"));
 });
+
+test("chunkBatchRequests skips person history scans for organization_identity and stays fast on large contexts", () => {
+  const ctx = baseContext();
+  ctx.historicalResults = Array.from({ length: 5000 }, (_, i) => ({
+    id: `hr-${i}`,
+    personId: `p-${i % 200}`,
+    raceId: `race-${i}`,
+    raceSlug: `race-slug-${i}`,
+    raceName: "Test Marathon",
+    raceDate: "2025-12-07",
+    mark: "2:10:00",
+    sourceId: "src-1",
+  }));
+  const orgCandidates = Array.from({ length: 150 }, (_, i) => `org-cand-${i}`);
+  const orgRequests = Array.from({ length: 100 }, (_, i) => ({
+    kind: "organization_identity" as const,
+    subjectRef: `o-${i}`,
+    question: "match org",
+    context: { organization: { key: `o-${i}`, name: `Club ${i}`, type: "club" } },
+    allowedIds: orgCandidates,
+    allowNetwork: false,
+  }));
+  const started = Date.now();
+  const chunks = chunkBatchRequests(orgRequests, ctx, { maxItems: 20, maxBytes: 100_000 });
+  const elapsedMs = Date.now() - started;
+  assert.ok(chunks.length >= 5, "should chunk 100 org requests into at least 5 chunks");
+  assert.equal(chunks.reduce((sum, c) => sum + c.length, 0), 100);
+  assert.ok(elapsedMs < 1000, `chunkBatchRequests took ${elapsedMs}ms, expected < 1000ms`);
+});
