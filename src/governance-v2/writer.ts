@@ -1,3 +1,9 @@
+import {
+  buildReadablePersonSlug,
+  isOpaquePersonSlug,
+  recordFormerPersonSlug,
+  resolveAvailablePersonSlug,
+} from "./person-slug.js";
 import { associationAsOf, canonicalAssociation, decideAssociation } from "./registration.js";
 import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
@@ -167,16 +173,15 @@ export class BusinessWriter {
             throw new StalePlanError(`person:${entityId}`);
           break;
         }
-        const collision = (
-          await c.query('SELECT id FROM public."Person" WHERE slug=$1', [
-            op.entity.slug,
-          ])
-        ).rowCount;
+        const preferredBaseSlug = isOpaquePersonSlug(op.entity.slug)
+          ? (buildReadablePersonSlug(op.entity.displayNameRoman) ?? op.entity.slug)
+          : op.entity.slug;
+        const finalSlug = await resolveAvailablePersonSlug(c, preferredBaseSlug);
         await c.query(
           'INSERT INTO public."Person" (id,slug,"displayNameJa","displayNameJaSearch","displayNameKana","displayNameRoman","birthDate","updatedAt") VALUES($1,$2,$3,$4,$5,$6,$7,clock_timestamp())',
           [
             entityId,
-            collision ? `${op.entity.slug}-${entityId}` : op.entity.slug,
+            finalSlug,
             displayNameJa,
             normalizeName(displayNameJa),
             op.entity.displayNameKana ?? null,
@@ -813,6 +818,9 @@ async function merge(
     `INSERT INTO public."NameVariant" (id,value,type,"${column}","updatedAt") VALUES($1,$2,'former',$3,clock_timestamp())`,
     [randomUUID(), name, op.canonicalId],
   );
+  if (person && duplicate.slug) {
+    await recordFormerPersonSlug(c, op.canonicalId, duplicate.slug);
+  }
   if (person)
     await c.query(
       'DELETE FROM public."PlayerRelationCache" WHERE "personId"=ANY($1::text[])',
@@ -878,11 +886,15 @@ async function split(
   ).rowCount;
   if (!from) throw new StalePlanError(`person:${op.fromPersonId}`);
   const displayNameJa = normalizePersonDisplayNameJa(op.target.displayNameJa);
+  const splitBaseSlug = isOpaquePersonSlug(op.target.slug)
+    ? (buildReadablePersonSlug(op.target.displayNameRoman) ?? op.target.slug)
+    : op.target.slug;
+  const splitSlug = await resolveAvailablePersonSlug(c, splitBaseSlug);
   await c.query(
     'INSERT INTO public."Person" (id,slug,"displayNameJa","displayNameJaSearch","displayNameKana","displayNameRoman","birthDate","updatedAt") VALUES($1,$2,$3,$4,$5,$6,$7,clock_timestamp())',
     [
       op.target.id,
-      op.target.slug,
+      splitSlug,
       displayNameJa,
       normalizeName(displayNameJa),
       op.target.displayNameKana ?? null,

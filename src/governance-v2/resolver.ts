@@ -1,3 +1,4 @@
+import { buildReadablePersonSlug, resolveAvailablePersonSlug } from "./person-slug.js";
 import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import { z } from "zod";
@@ -476,11 +477,8 @@ export async function executeResolutionFile(
                 `Person already exists for create_person target ID ${personId} (${existingPerson.displayNameJa})`,
               );
             }
-            const baseSlug = `person-${personId}`;
-            const slugCollision = (
-              await c.query('SELECT id FROM public."Person" WHERE slug=$1', [baseSlug])
-            ).rowCount;
-            const slug = slugCollision ? `${baseSlug}-${randomUUID().slice(0, 8)}` : baseSlug;
+            const baseSlug = buildReadablePersonSlug(decision.displayNameRoman) ?? `person-${personId}`;
+            const slug = await resolveAvailablePersonSlug(c, baseSlug);
             await c.query(
               `INSERT INTO public."Person"
                (id,slug,"displayNameJa","displayNameJaSearch","displayNameKana","displayNameRoman","displayNameZh","displayNameEn","birthDate",hometown,"registeredPrefecture","updatedAt")
