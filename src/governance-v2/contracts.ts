@@ -158,7 +158,7 @@ export const rowSchema = z
     registeredPrefecture: text.optional(),
     // 仅当赛事及对应组别已核实具备官方公认记录资格（如 JAAF / WA / WRk 公认，或大会要项明文认定）时
     // 才写入当日有效完赛成绩；非公认赛、商业赛、报名资格参考记录（資格記録）或未查实公认资格的比赛必须留空 []。
-    // 注：marathon 项目默认（isDeclaredPb !== true）仅在库内已有 PB 且本次严格更快时更新，不从单场完赛凭空新建；
+    // 注：marathon / ten_mile 项目默认（isDeclaredPb !== true）仅在库内已有 PB 且本次严格更快时更新，不从单场完赛凭空新建；
     // 仅当来源明确声明该成绩为选手自己ベスト/PB（如官方名册、Entry List PB 列、历代榜单）时设置 isDeclaredPb: true。
     pbs: z
       .array(

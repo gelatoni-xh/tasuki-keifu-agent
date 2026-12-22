@@ -1693,4 +1693,63 @@ test("#137 marathon PB from single race result updates only when faster and neve
   ).rows;
   assert.equal(after3.length, 1);
   assert.equal(after3[0].mark, "2:07:30");
+
+  // Case 4: ten_mile follows the exact same guard (no create without isDeclaredPb, create with isDeclaredPb, update when faster)
+  const tm1 = manifest("ten-mile-pb-skip-create", "apply");
+  tm1.batches = tm1.batches.slice(0, 1);
+  tm1.batches[0].rows[0].pbs = [{ discipline: "ten_mile", mark: "47:30" }];
+  const tmTask1 = await db.submit(tm1, store);
+  const tmRep1 = await new EventRunner(db, store, saver, {
+    writeEnabled: true,
+    researcher: async () => {
+      throw new Error("clean deterministic batch should not call LLM");
+    },
+  }).run(tmTask1);
+  assert.equal(tmRep1?.status, "completed");
+  const tmAfter1 = (
+    await pool.query(
+      `SELECT mark FROM public."PersonalBest" WHERE "personId"='p' AND discipline='ten_mile'`,
+    )
+  ).rows;
+  assert.equal(tmAfter1.length, 0, "single-race ten_mile result must not create PB when none exists");
+
+  const tm2 = manifest("ten-mile-pb-declared-create", "apply");
+  tm2.batches = tm2.batches.slice(0, 1);
+  tm2.batches[0].rows[0].pbs = [
+    { discipline: "ten_mile", mark: "46:10", isDeclaredPb: true },
+  ] as unknown as typeof tm2.batches[0]["rows"][0]["pbs"];
+  const tmTask2 = await db.submit(tm2, store);
+  const tmRep2 = await new EventRunner(db, store, saver, {
+    writeEnabled: true,
+    researcher: async () => {
+      throw new Error("clean deterministic batch should not call LLM");
+    },
+  }).run(tmTask2);
+  assert.equal(tmRep2?.status, "completed");
+  const tmAfter2 = (
+    await pool.query(
+      `SELECT mark FROM public."PersonalBest" WHERE "personId"='p' AND discipline='ten_mile'`,
+    )
+  ).rows;
+  assert.equal(tmAfter2.length, 1);
+  assert.equal(tmAfter2[0].mark, "46:10");
+
+  const tm3 = manifest("ten-mile-pb-faster-update", "apply");
+  tm3.batches = tm3.batches.slice(0, 1);
+  tm3.batches[0].rows[0].pbs = [{ discipline: "ten_mile", mark: "45:55" }];
+  const tmTask3 = await db.submit(tm3, store);
+  const tmRep3 = await new EventRunner(db, store, saver, {
+    writeEnabled: true,
+    researcher: async () => {
+      throw new Error("clean deterministic batch should not call LLM");
+    },
+  }).run(tmTask3);
+  assert.equal(tmRep3?.status, "completed");
+  const tmAfter3 = (
+    await pool.query(
+      `SELECT mark FROM public."PersonalBest" WHERE "personId"='p' AND discipline='ten_mile'`,
+    )
+  ).rows;
+  assert.equal(tmAfter3.length, 1);
+  assert.equal(tmAfter3[0].mark, "45:55");
 });
