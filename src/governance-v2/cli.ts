@@ -172,9 +172,9 @@ async function main() {
       : new InlinePayloadStore();
     if (command === "submit") {
       if (!arg) throw new Error("submit requires manifest file");
-      console.log(
-        await db.submit(JSON.parse(await readFile(arg, "utf8")), store),
-      );
+      const rawManifest = JSON.parse(await readFile(arg, "utf8"));
+      await db.validateManifestTargets(rawManifest);
+      console.log(await db.submit(rawManifest, store));
       return;
     }
     if (command === "run" || command === "work-once" || command === "worker") {

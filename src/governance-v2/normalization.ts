@@ -24,9 +24,10 @@ import {
 import { DEFAULT_RESEARCH_CONCURRENCY, mapWithConcurrency } from "./config.js";
 
 export const NORMALIZATION_POLICY_VERSION = "whole-group-cross-check/11";
-export const MAX_BATCH_LLM_ITEMS = 40;
-export const MAX_BATCH_LLM_BYTES = 240_000;
+export const MAX_BATCH_LLM_ITEMS = 15;
+export const MAX_BATCH_LLM_BYTES = 70_000;
 export const MAX_CROSS_CHECK_ROWS = 60;
+export const MAX_CROSS_CHECK_BYTES = 240_000;
 
 export type ChunkLimits = {
   maxItems?: number;
@@ -91,7 +92,7 @@ export function chunkCrossCheckBatchInputs(
   limits: ChunkLimits = {},
 ): BatchInput[] {
   const maxRows = Math.max(1, limits.maxRows ?? MAX_CROSS_CHECK_ROWS);
-  const maxBytes = Math.max(4_096, limits.maxBytes ?? MAX_BATCH_LLM_BYTES);
+  const maxBytes = Math.max(4_096, limits.maxBytes ?? MAX_CROSS_CHECK_BYTES);
   const recallCache = new Map<string, Context["people"]>();
   const fullContext = buildCrossCheckInput(input, ctx, state, resolution, recallCache);
   if (

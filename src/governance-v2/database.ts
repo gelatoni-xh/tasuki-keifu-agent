@@ -128,6 +128,63 @@ export class GovernanceDB {
       return fn(c);
     });
   }
+  async validateManifestTargets(raw: unknown) {
+    const manifest = manifestSchema.parse(raw);
+    const edition = (
+      await this.readPool.query(
+        'SELECT id FROM public."CompetitionEdition" WHERE id=$1',
+        [manifest.eventEditionId],
+      )
+    ).rows[0];
+    if (!edition) {
+      throw new Error(
+        `Submit pre-flight failed: CompetitionEdition not found: ${manifest.eventEditionId}`,
+      );
+    }
+
+    const raceSlugs = [...new Set(manifest.batches.map((b) => b.raceSlug))];
+    const existingRaces = new Set(
+      (
+        await this.readPool.query(
+          'SELECT slug FROM public."Race" WHERE "competitionEditionId"=$1 AND slug = ANY($2::text[])',
+          [manifest.eventEditionId, raceSlugs],
+        )
+      ).rows.map((r: { slug: string }) => r.slug),
+    );
+    const missingRaces = raceSlugs.filter((s) => !existingRaces.has(s));
+    if (missingRaces.length) {
+      throw new Error(
+        `Submit pre-flight failed: Race(s) missing or not in CompetitionEdition ${manifest.eventEditionId}: ${missingRaces.join(", ")}`,
+      );
+    }
+
+    const sourceIds = [
+      ...new Set(
+        manifest.batches
+          .flatMap((b) => [
+            b.sourceId,
+            ...b.rows.flatMap((r) => (r.pbs ?? []).map((pb) => pb.sourceId)),
+          ])
+          .filter((id): id is string => typeof id === "string" && id.length > 0),
+      ),
+    ];
+    if (sourceIds.length) {
+      const existingSources = new Set(
+        (
+          await this.readPool.query(
+            'SELECT id FROM public."Source" WHERE id = ANY($1::text[])',
+            [sourceIds],
+          )
+        ).rows.map((r: { id: string }) => r.id),
+      );
+      const missingSources = sourceIds.filter((s) => !existingSources.has(s));
+      if (missingSources.length) {
+        throw new Error(
+          `Submit pre-flight failed: Source(s) not found: ${missingSources.join(", ")}`,
+        );
+      }
+    }
+  }
   async submit(raw: unknown, store: PayloadStore) {
     const manifest = manifestSchema.parse(raw),
       hash = fingerprint(manifest);
