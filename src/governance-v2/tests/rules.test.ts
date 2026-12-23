@@ -69,6 +69,21 @@ test("academic year boundary and reciprocal school anchors", () => {
     ]),
     null,
   );
+  // Complete standard Japanese academic window inferred from university chains to junior high school
+  const chainedJh = adjacentSchoolWindow("junior_high_school", [
+    membership({
+      organizationType: "high_school",
+      startDate: "2021-04-01",
+      endDate: "2024-03-31",
+      startYear: 2021,
+      endYear: 2024,
+      startBasis: "inferred",
+      endBasis: "inferred",
+      evidence: { rule: "university_start_to_high_school" },
+    }),
+  ]);
+  assert.equal(chainedJh?.startDate, "2018-04-01");
+  assert.equal(chainedJh?.endDate, "2021-03-31");
 });
 test("inference fills blanks and does not treat estimates as facts or end employment", () => {
   const old = membership({ startDate: "2022-04-01", startBasis: "source" });

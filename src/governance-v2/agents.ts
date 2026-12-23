@@ -1128,11 +1128,15 @@ export function resolveMembershipRules(batchId: string, input: BatchInput, ctx: 
       out.metrics.ruleDecisions++;
       if (res.findings.some(f => f.code === "membership_organization_unresolved" &&
           f.subjectRef === hint.organizationKey && f.status === "unresolved")) continue;
+      const inputOrg = input.organizations.find((x) => x.key === hint.organizationKey);
       const organizationId = res.organizationMap[hint.organizationKey] ??
         ctx.organizations.find((o) => normalizeOrganizationName(o.nameJa) === normalizeOrganizationName(
-          input.organizations.find((x) => x.key === hint.organizationKey)?.name ?? "",
+          inputOrg?.name ?? "",
         ))?.id;
       if (!organizationId) {
+        if (inputOrg && ["club", "company", "student_union_select", "unknown"].includes(inputOrg.type)) {
+          continue;
+        }
         out.findings.push(unresolved(
           `membership_organization_missing:${row.key}:${hint.organizationKey}`,
           row.key,
@@ -1261,6 +1265,17 @@ export function inferMembershipTimeline(state: MembershipWork, ctx: Context): Me
     ].sort() };
     all.set(m.id, m);
   }
+  for (let pass = 0; pass < 2; pass++) {
+    for (const m of all.values()) {
+      if (!affected.has(m.personId)) continue;
+      if ((!m.startDate || !m.endDate) && [...all.values()].filter(x =>
+        x.personId === m.personId && x.type === m.type && x.organizationType === m.organizationType).length === 1) {
+        const inferred = adjacentSchoolWindow(m.organizationType,
+          [...all.values()].filter(x => x.personId === m.personId));
+        if (inferred) Object.assign(m, fillUnknownDates(m, inferred));
+      }
+    }
+  }
   for (const m of all.values()) {
     if (!affected.has(m.personId)) continue;
     if (m.organizationType === "corporate_team" && !m.startDate && m.startYear === undefined) {
@@ -1269,12 +1284,6 @@ export function inferMembershipTimeline(state: MembershipWork, ctx: Context): Me
         ["source", "inferred"].includes(x.endBasis)).map(x => x.endDate!))];
       if (ends.length === 1)
         m.evidence = { ...m.evidence, schoolEndBeforeCorporateObservation: ends[0] };
-    }
-    if ((!m.startDate || !m.endDate) && [...all.values()].filter(x =>
-      x.personId === m.personId && x.type === m.type && x.organizationType === m.organizationType).length === 1) {
-      const inferred = adjacentSchoolWindow(m.organizationType,
-        [...all.values()].filter(x => x.personId === m.personId));
-      if (inferred) Object.assign(m, fillUnknownDates(m, inferred));
     }
   }
   work.memberships = [...all.values()];
