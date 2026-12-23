@@ -839,22 +839,9 @@ function anchorYear(m: Membership, side: "start" | "end"): number | null {
   const basis = side === "start" ? m.startBasis : m.endBasis;
   if (basis === "source") return year;
 
-  // Legacy school rows often have a complete standard Japanese academic window
+  // School rows with a complete standard Japanese academic window
   // (e.g. 2023-04-01..2026-03-31, span = 3 for JH/HS or 4 for university)
-  // while startDateBasis/endDateBasis remain "unknown" and dateEvidence is empty.
-  // Allow them as single-hop anchors, but do not chain off another adjacent-school estimate.
-  const adjacentRules = new Set([
-    "university_start_to_high_school",
-    "high_school_end_to_university",
-    "junior_high_school_end_to_high_school",
-    "high_school_start_to_junior_high_school",
-  ]);
-  if (
-    typeof m.evidence?.rule === "string" &&
-    adjacentRules.has(m.evidence.rule)
-  ) {
-    return null;
-  }
+  // are valid anchors for chained school-stage inference (Univ <-> HS <-> JHS).
   if (
     startYear !== undefined &&
     endYear !== undefined &&
