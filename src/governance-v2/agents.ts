@@ -18,14 +18,21 @@ import {
   type Window,
 } from "./contracts.js";
 import {
+  canonicalPrefectureLabel,
   expectedOrganizationTypesForCompetition,
+  hasPrefectureConflict,
   inferOrganizationTypeFromName,
+  isBareJuniorHighSchoolName,
+  isDistinctJuniorHighSchoolConflict,
   isDistinctUniversityBranchConflict,
   isDnsRow,
   isFormalOrganizationType,
   isKanaKanjiSubsequenceMatch,
   isOrganizationAbbreviationRecallMatch,
   isOrganizationNameCompatibleWithType,
+  isUnsafeJuniorHighSchoolAlias,
+  prefectureFromOrganizationName,
+  safeOrganizationAliases,
   createPeopleRecallFinder,
   isSchoolAttendanceDuplicateType,
   isStrictPersonNameMatch,
@@ -148,11 +155,50 @@ export async function normalizeOrganizations(
     if (!expectedTypes?.length || !raceRepresentingOrgKeys.has(orgKey)) return true;
     return expectedTypes.includes(candidateType as (typeof expectedTypes)[number]);
   };
+  const orgByKey = new Map(input.organizations.map((o) => [o.key, o]));
+  const activePrefecturesForOrg = (org: BatchInput["organizations"][number]): string[] => {
+    const prefs = new Set<string>();
+    const fromName = prefectureFromOrganizationName(org.name);
+    if (fromName) prefs.add(fromName);
+    for (const row of input.rows) {
+      const isDirectRaceOrg = row.organizationKey === org.key;
+      const isActiveEnrolledHint = row.memberships.some(
+        (m) => m.organizationKey === org.key && m.type === "enrolled",
+      );
+      if (!isDirectRaceOrg && !isActiveEnrolledHint) continue;
+      const regPref = canonicalPrefectureLabel(row.registeredPrefecture);
+      if (regPref) prefs.add(regPref);
+      if (row.organizationKey && row.organizationKey !== org.key) {
+        const raceOrg = orgByKey.get(row.organizationKey);
+        if (raceOrg?.type === "prefecture_representative") {
+          const teamPref = canonicalPrefectureLabel(raceOrg.name);
+          if (teamPref) prefs.add(teamPref);
+        }
+      }
+    }
+    return [...prefs];
+  };
+  const isBareJhsPrefConflict = (
+    orgName: string,
+    activePrefs: readonly string[],
+    candidate: Context["organizations"][number],
+  ): boolean =>
+    candidate.type === "junior_high_school" &&
+    (isBareJuniorHighSchoolName(orgName) ||
+      isUnsafeJuniorHighSchoolAlias(candidate.nameJa, orgName, candidate.type)) &&
+    hasPrefectureConflict(activePrefs, candidate.prefecture);
+
   for (const org of input.organizations) {
     out.metrics.ruleDecisions++;
     if (["club", "company", "student_union_select"].includes(org.type)) continue;
-    const name = normalizeName(org.name),
-      identity = `${name}:${org.type}`;
+    const name = normalizeName(org.name);
+    const activePrefs = activePrefecturesForOrg(org);
+    const identity =
+      org.type === "junior_high_school" &&
+      isBareJuniorHighSchoolName(org.name) &&
+      activePrefs.length === 1
+        ? `${name}:${org.type}:${activePrefs[0]}`
+        : `${name}:${org.type}`;
     const rawMapped = ctx.sourceMappings.find(
       (m) =>
         m.sourceId === input.sourceId &&
@@ -165,14 +211,24 @@ export async function normalizeOrganizations(
       (!mappedOrg ||
         (allowedByCompetition(org.key, mappedOrg.type) &&
           isOrganizationNameCompatibleWithType(org.name, mappedOrg.type) &&
-          !isDistinctUniversityBranchConflict(org.name, mappedOrg.nameJa, mappedOrg.type)))
+          !isDistinctUniversityBranchConflict(org.name, mappedOrg.nameJa, mappedOrg.type) &&
+          !isDistinctJuniorHighSchoolConflict(org.name, mappedOrg.nameJa, mappedOrg.type) &&
+          !isBareJhsPrefConflict(org.name, activePrefs, mappedOrg) &&
+          !(
+            mappedOrg.type === "junior_high_school" &&
+            !org.sourceKey &&
+            isUnsafeJuniorHighSchoolAlias(mappedOrg.nameJa, org.name, mappedOrg.type)
+          )))
         ? rawMapped
         : undefined;
     const rawOverride = overrides[org.key];
     const overrideOrg = rawOverride ? ctx.organizations.find((o) => o.id === rawOverride) : undefined;
     const safeOverride =
       rawOverride &&
-      (!overrideOrg || !isDistinctUniversityBranchConflict(org.name, overrideOrg.nameJa, overrideOrg.type))
+      (!overrideOrg ||
+        (!isDistinctUniversityBranchConflict(org.name, overrideOrg.nameJa, overrideOrg.type) &&
+          !isDistinctJuniorHighSchoolConflict(org.name, overrideOrg.nameJa, overrideOrg.type) &&
+          !isBareJhsPrefConflict(org.name, activePrefs, overrideOrg)))
         ? rawOverride
         : undefined;
     if (org.type === "unknown") {
@@ -185,7 +241,9 @@ export async function normalizeOrganizations(
             isFormalOrganizationType(o.type) &&
             allowedByCompetition(org.key, o.type) &&
             isOrganizationNameCompatibleWithType(org.name, o.type) &&
-            !isDistinctUniversityBranchConflict(org.name, o.nameJa, o.type),
+            !isDistinctUniversityBranchConflict(org.name, o.nameJa, o.type) &&
+            !isDistinctJuniorHighSchoolConflict(org.name, o.nameJa, o.type) &&
+            !isBareJhsPrefConflict(org.name, activePrefs, o),
         )
         ? mapped
         : undefined;
@@ -195,7 +253,10 @@ export async function normalizeOrganizations(
           allowedByCompetition(org.key, o.type) &&
           isOrganizationNameCompatibleWithType(org.name, o.type) &&
           !isDistinctUniversityBranchConflict(org.name, o.nameJa, o.type) &&
-          [o.nameJa, ...(o.aliases ?? [])].some(
+          !isDistinctJuniorHighSchoolConflict(org.name, o.nameJa, o.type) &&
+          !(o.type === "junior_high_school" && isUnsafeJuniorHighSchoolAlias(o.nameJa, org.name, o.type)) &&
+          !isBareJhsPrefConflict(org.name, activePrefs, o) &&
+          [o.nameJa, ...safeOrganizationAliases(o)].some(
             (n) =>
               normalizeOrganizationName(n) ===
               normalizeOrganizationName(org.name),
@@ -211,6 +272,8 @@ export async function normalizeOrganizations(
         canonical &&
         isOrganizationNameCompatibleWithType(org.name, canonical.type) &&
         !isDistinctUniversityBranchConflict(org.name, canonical.nameJa, canonical.type) &&
+        !isDistinctJuniorHighSchoolConflict(org.name, canonical.nameJa, canonical.type) &&
+        !isUnsafeJuniorHighSchoolAlias(canonical.nameJa, org.name, canonical.type) &&
         normalizeName(canonical.nameJa) !== name &&
         !canonical.aliases?.some((v) => normalizeName(v) === name)
       ) {
@@ -231,7 +294,11 @@ export async function normalizeOrganizations(
       }
       out.organizationMap[org.key] = formalId;
       resolved.set(identity, formalId);
-      if (mapped !== formalId) {
+      const skipUnsafeBareJhsSourceMap =
+        canonical?.type === "junior_high_school" &&
+        !org.sourceKey &&
+        isUnsafeJuniorHighSchoolAlias(canonical.nameJa, org.name, canonical.type);
+      if (mapped !== formalId && !skipUnsafeBareJhsSourceMap) {
         out.changes.push(
           change(
             batchId,
@@ -259,7 +326,10 @@ export async function normalizeOrganizations(
         allowedByCompetition(org.key, o.type) &&
         isOrganizationNameCompatibleWithType(org.name, o.type) &&
         !isDistinctUniversityBranchConflict(org.name, o.nameJa, o.type) &&
-        [o.nameJa, ...(o.aliases ?? [])].some(
+        !isDistinctJuniorHighSchoolConflict(org.name, o.nameJa, o.type) &&
+        !(o.type === "junior_high_school" && isUnsafeJuniorHighSchoolAlias(o.nameJa, org.name, o.type)) &&
+        !isBareJhsPrefConflict(org.name, activePrefs, o) &&
+        [o.nameJa, ...safeOrganizationAliases(o)].some(
           (n) =>
             normalizeOrganizationName(n) ===
             normalizeOrganizationName(org.name),
@@ -278,8 +348,10 @@ export async function normalizeOrganizations(
           allowedByCompetition(org.key, o.type) &&
           isOrganizationNameCompatibleWithType(org.name, o.type) &&
           !isDistinctUniversityBranchConflict(org.name, o.nameJa, o.type) &&
+          !isDistinctJuniorHighSchoolConflict(org.name, o.nameJa, o.type) &&
+          !isBareJhsPrefConflict(org.name, activePrefs, o) &&
           (o.slug === org.slug ||
-            [o.nameJa, ...(o.aliases ?? [])].some(n => (normalizeName(n).startsWith(name.slice(0, 2)) ||
+            [o.nameJa, ...safeOrganizationAliases(o)].some(n => (normalizeName(n).startsWith(name.slice(0, 2)) ||
               (strippedName.length >= 2 && normalizeName(stripOrganizationPrefixForRecall(n)).startsWith(strippedName.slice(0, 2))) ||
               isOrganizationAbbreviationRecallMatch(org.name, n, o.type) ||
               (recallContains && name.length >= 2 && normalizeName(n).includes(name))))) &&
@@ -291,8 +363,12 @@ export async function normalizeOrganizations(
             kind: "organization_identity",
             subjectRef: org.key,
             question:
-              "判断来源名称是否是候选组织的普通简称或变体；只使用现有资料，不联网。",
-            context: { input: org, candidates: recalled },
+              "判断来源名称是否是候选组织的普通简称或变体；只使用现有资料，不联网。中学校须核对自治体与都道府县，无自治体前缀的裸中学名缺少同地区证据不得归入带自治体前缀的存量中学。",
+            context: {
+              input: org,
+              candidates: recalled,
+              ...(activePrefs.length ? { associatedPrefectures: activePrefs } : {}),
+            },
             allowedIds: recalled.map((o) => o.id),
             allowNetwork: false,
             providedEvidence: [
@@ -305,7 +381,9 @@ export async function normalizeOrganizations(
         if (
           r.answer?.verdict === "match" &&
           matchedRecalled &&
-          !isDistinctUniversityBranchConflict(org.name, matchedRecalled.nameJa, matchedRecalled.type)
+          !isDistinctUniversityBranchConflict(org.name, matchedRecalled.nameJa, matchedRecalled.type) &&
+          !isDistinctJuniorHighSchoolConflict(org.name, matchedRecalled.nameJa, matchedRecalled.type) &&
+          !isBareJhsPrefConflict(org.name, activePrefs, matchedRecalled)
         )
           id = matchedRecalled.id;
         else if (r.answer?.verdict !== "distinct")
@@ -329,7 +407,11 @@ export async function normalizeOrganizations(
           subjectRef: org.key,
           question:
             "同名同类型组织存在多个档案，误合并或误拆分会影响所属和成绩，请确定规范组织或保持不同组织。",
-          context: { input: org, candidates },
+          context: {
+            input: org,
+            candidates,
+            ...(activePrefs.length ? { associatedPrefectures: activePrefs } : {}),
+          },
           allowedIds: candidates.map((c) => c.id),
         },
         out.metrics,
@@ -375,6 +457,8 @@ export async function normalizeOrganizations(
       canonical &&
       isOrganizationNameCompatibleWithType(org.name, canonical.type) &&
       !isDistinctUniversityBranchConflict(org.name, canonical.nameJa, canonical.type) &&
+      !isDistinctJuniorHighSchoolConflict(org.name, canonical.nameJa, canonical.type) &&
+      !isUnsafeJuniorHighSchoolAlias(canonical.nameJa, org.name, canonical.type) &&
       normalizeName(canonical.nameJa) !== name &&
       !canonical.aliases?.some((v) => normalizeName(v) === name)
     )
@@ -394,7 +478,11 @@ export async function normalizeOrganizations(
       );
     out.organizationMap[org.key] = id;
     resolved.set(identity, id);
-    if (mapped !== id)
+    const skipUnsafeBareJhsSourceMap =
+      canonical?.type === "junior_high_school" &&
+      !org.sourceKey &&
+      isUnsafeJuniorHighSchoolAlias(canonical.nameJa, org.name, canonical.type);
+    if (mapped !== id && !skipUnsafeBareJhsSourceMap)
       out.changes.push(
         change(
           batchId,

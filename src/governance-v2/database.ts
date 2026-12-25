@@ -6,6 +6,7 @@ import {
   expectedOrganizationTypesForCompetition,
   fingerprint,
   hasForeignNameScript,
+  isUnsafeJuniorHighSchoolAlias,
   createPersonRecallMatcher,
   KANJI_VARIANT_FROM,
   KANJI_VARIANT_TO,
@@ -450,11 +451,11 @@ export class GovernanceDB {
       );
       const peopleRows = (
         await c.query(
-          `SELECT p.*, COALESCE((SELECT array_agg(n.value) FROM public."NameVariant" n WHERE n."personId"=p.id),'{}') AS aliases FROM public."Person" p
+          `SELECT p.*, COALESCE((SELECT array_agg(n.value) FROM public."NameVariant" n WHERE n."personId"=p.id AND COALESCE(n.language,'')<>'slug'),'{}') AS aliases FROM public."Person" p
         WHERE ${sqlNormName('p."displayNameJa"')}=ANY($1::text[])
         OR ${sqlNormName('COALESCE(p."displayNameKana",\'\')')}=ANY($1::text[]) OR ${sqlNormName('COALESCE(p."displayNameRoman",\'\')')}=ANY($1::text[]) OR ${sqlNormName('COALESCE(p."displayNameEn",\'\')')}=ANY($1::text[])
         OR p.id=ANY($2::text[])
-        OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."personId"=p.id AND ${sqlNormName("n.value")}=ANY($1::text[]))
+        OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."personId"=p.id AND COALESCE(n.language,'')<>'slug' AND ${sqlNormName("n.value")}=ANY($1::text[]))
         OR (cardinality($5::text[])>0 AND char_length(${sqlNormName('p."displayNameJa"')})>=3 AND (LEFT(${sqlNormName('p."displayNameJa"')},2)=ANY($5::text[]) OR RIGHT(${sqlNormName('p."displayNameJa"')},2)=ANY($6::text[])))`,
           [
             names,
@@ -470,11 +471,11 @@ export class GovernanceDB {
         const existingIds = new Set(peopleRows.map((p) => p.id));
         const foreignRows = (
           await c.query(
-            `SELECT p.*, COALESCE((SELECT array_agg(n.value) FROM public."NameVariant" n WHERE n."personId"=p.id),'{}') AS aliases
+            `SELECT p.*, COALESCE((SELECT array_agg(n.value) FROM public."NameVariant" n WHERE n."personId"=p.id AND COALESCE(n.language,'')<>'slug'),'{}') AS aliases
              FROM public."Person" p
              WHERE p."displayNameJa" ~ '[A-Za-zァ-ヶー]'
                 OR COALESCE(p."displayNameEn",'') <> ''
-                OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."personId"=p.id AND n.value ~ '[A-Za-zァ-ヶー]')
+                OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."personId"=p.id AND COALESCE(n.language,'')<>'slug' AND n.value ~ '[A-Za-zァ-ヶー]')
              ORDER BY p."updatedAt" DESC
              LIMIT 500`,
           )
@@ -553,7 +554,7 @@ export class GovernanceDB {
           FROM public."SourceReference" sr WHERE sr."personId"=p.id
           ORDER BY sr.id LIMIT 11) h WHERE p.id=ANY($1::text[])`, [people.map(p => p.id)])).rows;
       const sqlOrgNorm = (expr: string) =>
-        `replace(regexp_replace(regexp_replace(regexp_replace(translate(lower(regexp_replace(normalize(${expr},NFKC),'[[:space:]・･]','','g')),$8,$9),'高等学校$','高'),'高校$','高'),'大学$','大'),'付属','附属')`;
+        `replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(translate(lower(regexp_replace(normalize(${expr},NFKC),'[[:space:]・･]','','g')),$8,$9),'高等学校$','高'),'高校$','高'),'中学校$','中'),'中学$','中'),'大学$','大'),'付属','附属')`;
       const orgNames = [
         ...new Set(
           input.organizations.flatMap((o) => {
@@ -582,11 +583,11 @@ export class GovernanceDB {
       ];
       const orgRows = (
         await c.query(
-          `SELECT o.*, COALESCE((SELECT array_agg(n.value) FROM public."NameVariant" n WHERE n."organizationId"=o.id),'{}') AS aliases FROM public."Organization" o WHERE ${sqlOrgNorm('o."nameJa"')}=ANY($1::text[]) OR ${sqlOrgNorm('COALESCE(o."shortName",\'\')')}=ANY($1::text[]) OR LEFT(normalize(o."nameJa",NFKC),2)=ANY($3::text[]) OR o.slug=ANY($4::text[]) OR o.id=ANY($2::text[]) OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."organizationId"=o.id AND (${sqlOrgNorm("n.value")}=ANY($1::text[]) OR LEFT(normalize(n.value,NFKC),2)=ANY($3::text[])))
-          OR (o.type IN ('university','high_school') AND cardinality($7::text[]) > 0 AND (${sqlOrgNorm('o."nameJa"')} LIKE ANY($7::text[]) OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."organizationId"=o.id AND ${sqlOrgNorm("n.value")} LIKE ANY($7::text[]))))
+          `SELECT o.*, COALESCE((SELECT array_agg(n.value) FROM public."NameVariant" n WHERE n."organizationId"=o.id AND COALESCE(n.language,'')<>'slug'),'{}') AS aliases FROM public."Organization" o WHERE ${sqlOrgNorm('o."nameJa"')}=ANY($1::text[]) OR ${sqlOrgNorm('COALESCE(o."shortName",\'\')')}=ANY($1::text[]) OR LEFT(normalize(o."nameJa",NFKC),2)=ANY($3::text[]) OR o.slug=ANY($4::text[]) OR o.id=ANY($2::text[]) OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."organizationId"=o.id AND COALESCE(n.language,'')<>'slug' AND (${sqlOrgNorm("n.value")}=ANY($1::text[]) OR LEFT(normalize(n.value,NFKC),2)=ANY($3::text[])))
+          OR (o.type IN ('university','high_school') AND cardinality($7::text[]) > 0 AND (${sqlOrgNorm('o."nameJa"')} LIKE ANY($7::text[]) OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."organizationId"=o.id AND COALESCE(n.language,'')<>'slug' AND ${sqlOrgNorm("n.value")} LIKE ANY($7::text[]))))
           OR ($5::boolean AND EXISTS(SELECT 1 FROM unnest($6::text[]) label
             WHERE length(label)>=2 AND (strpos(lower(regexp_replace(normalize(o."nameJa",NFKC),'[[:space:]・･]','','g')),label)>0
-              OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."organizationId"=o.id
+              OR EXISTS(SELECT 1 FROM public."NameVariant" n WHERE n."organizationId"=o.id AND COALESCE(n.language,'')<>'slug'
                 AND strpos(lower(regexp_replace(normalize(n.value,NFKC),'[[:space:]・･]','','g')),label)>0))))`,
           [
             orgNames,
@@ -605,11 +606,18 @@ export class GovernanceDB {
           ],
         )
       ).rows;
-      const organizations: Org[] = orgRows.map((o) => ({
-        ...o,
-        updatedAt: iso(o.updatedAt),
-        aliases: [...o.aliases, ...(o.shortName ? [o.shortName] : [])],
-      }));
+      const organizations: Org[] = orgRows.map((o) => {
+        const rawAliases: string[] = [...(o.aliases ?? []), ...(o.shortName ? [o.shortName] : [])];
+        const safeAliases =
+          o.type === "junior_high_school"
+            ? rawAliases.filter((alias) => !isUnsafeJuniorHighSchoolAlias(o.nameJa, alias, o.type))
+            : rawAliases;
+        return {
+          ...o,
+          updatedAt: iso(o.updatedAt),
+          aliases: safeAliases,
+        };
+      });
       const pbs: PB[] = (
         await c.query(
           'SELECT p.*,COALESCE(s.reliability,0) AS reliability FROM public."PersonalBest" p LEFT JOIN public."Source" s ON s.id=p."sourceId" WHERE p."personId"=ANY($1::text[])',

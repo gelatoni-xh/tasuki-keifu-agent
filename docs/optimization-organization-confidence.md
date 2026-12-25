@@ -128,10 +128,11 @@ unconfirmed club/company/unknown:
 后续规则版本需要：
 
 1. 输入适配器保留 `raceOrganizationName`，并把它与可治理的 `organizationKey` 分开。
-2. `club`、`company`、`unknown` 不进入组织创建、组织研究和组织 Membership 推断。
+2. `club`、`company`、`unknown` 不进入组织创建、组织研究和组织 Membership 推断（`unknown` 仅允许精确命中唯一无歧义正式组织时复用，且禁止用无自治体前缀的裸中学名自动复用带自治体前缀的存量中学）。
 3. 未确认参赛名称仍可参与人物身份的上下文展示，但不能作为“同人”或“不同人”的单独证据。
 4. 只有显式来源类型或已确认映射才能建立学校/实业团 Membership。
 5. 赛事成绩必须完整写入；组织无法确认不应阻止成绩写入，也不应静默丢掉原始名称。
+6. 中学校（`junior_high_school`）禁止将无自治体前缀的裸校名（如 `高田中`、`河南中`、`吉田中`、`向陽中`）写入 `NameVariant` / `shortName` 或参与无条件确定性自动命中；仅允许带自治体前缀的简称或唯一私立校简称作为 `NameVariant` 留存，同时 `loadContext` 统一过滤 `language = 'slug'` 的路由重定向变体。
 
 ## 7. 分阶段实施
 
