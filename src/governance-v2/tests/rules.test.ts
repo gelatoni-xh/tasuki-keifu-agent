@@ -3,15 +3,22 @@ import test from "node:test";
 import {
   academicWindow,
   adjacentSchoolWindow,
+  canonicalPrefectureLabel,
   fillUnknownDates,
+  hasPrefectureConflict,
   inferOrganizationTypeFromName,
+  isBareJuniorHighSchoolName,
+  isDistinctJuniorHighSchoolConflict,
   isDistinctUniversityBranchConflict,
   isDnsRow,
   isOrganizationAbbreviationRecallMatch,
+  isUnsafeJuniorHighSchoolAlias,
+  juniorHighSchoolMunicipalityPrefix,
   markMillis,
   membershipConflict,
   normalizeName,
   normalizeSearchName,
+  safeOrganizationAliases,
   shouldUpdatePB,
   universityBranchQualifier,
 } from "../rules.js";
@@ -540,4 +547,63 @@ test("cross-regional-federation university branches stay distinct from main camp
   assert.equal(inferOrganizationTypeFromName("東海大学九州"), "university");
   assert.equal(inferOrganizationTypeFromName("日本大学工学部"), "university");
   assert.equal(inferOrganizationTypeFromName("東海大札幌高校"), "high_school");
+});
+
+test("junior high school municipality prefix, bare-name detection, and unsafe alias guards", () => {
+  assert.equal(juniorHighSchoolMunicipalityPrefix("出雲市立河南中学校"), "出雲");
+  assert.equal(juniorHighSchoolMunicipalityPrefix("会津美里町立高田中学校"), "会津美里");
+  assert.equal(juniorHighSchoolMunicipalityPrefix("吉田町立吉田中学校"), "吉田");
+  assert.equal(juniorHighSchoolMunicipalityPrefix("嬉野市立吉田中学校"), "嬉野");
+  assert.equal(juniorHighSchoolMunicipalityPrefix("福井市足羽第一中学校"), "福井");
+  assert.equal(juniorHighSchoolMunicipalityPrefix("四日市市立楠中学校"), "四日市");
+  assert.equal(juniorHighSchoolMunicipalityPrefix("十日町市立吉田中学校"), "十日町");
+  assert.equal(juniorHighSchoolMunicipalityPrefix("羽村市立羽村第一中学校"), "羽村");
+  assert.equal(juniorHighSchoolMunicipalityPrefix("河南中"), undefined);
+  assert.equal(juniorHighSchoolMunicipalityPrefix("市立守山"), undefined);
+
+  assert.equal(isBareJuniorHighSchoolName("河南中"), true);
+  assert.equal(isBareJuniorHighSchoolName("高田中学校"), true);
+  assert.equal(isBareJuniorHighSchoolName("市立守山"), true);
+  assert.equal(isBareJuniorHighSchoolName("出雲市立河南中学校"), false);
+  assert.equal(isBareJuniorHighSchoolName("金沢学院大学附属中学校"), false);
+  assert.equal(isBareJuniorHighSchoolName("浜松開誠館中学校"), false);
+
+  assert.equal(isDistinctJuniorHighSchoolConflict("吉田町立吉田中学校", "嬉野市立吉田中学校", "junior_high_school"), true);
+  assert.equal(isDistinctJuniorHighSchoolConflict("川崎市立川中島中学校", "長野市立川中島中学校", "junior_high_school"), true);
+  assert.equal(isDistinctJuniorHighSchoolConflict("出雲市立河南中", "出雲市立河南中学校", "junior_high_school"), false);
+  assert.equal(isDistinctJuniorHighSchoolConflict("河南中", "出雲市立河南中学校", "junior_high_school"), false);
+
+  // Unsafe bare aliases on municipality-prefixed JHS orgs
+  assert.equal(isUnsafeJuniorHighSchoolAlias("出雲市立河南中学校", "河南中", "junior_high_school"), true);
+  assert.equal(isUnsafeJuniorHighSchoolAlias("会津美里町立高田中学校", "高田中学校", "junior_high_school"), true);
+  assert.equal(isUnsafeJuniorHighSchoolAlias("吉田町立吉田中学校", "吉田中", "junior_high_school"), true);
+  assert.equal(isUnsafeJuniorHighSchoolAlias("出水市立出水中学校", "出水中学校", "junior_high_school"), true);
+  assert.equal(isUnsafeJuniorHighSchoolAlias("守山市立守山中学校", "市立守山", "junior_high_school"), true);
+  assert.equal(isUnsafeJuniorHighSchoolAlias("南砺市立平中学校", "平中", "junior_high_school"), true);
+  assert.equal(isUnsafeJuniorHighSchoolAlias("嬉野市立吉田中学校", "吉田町立吉田中学校", "junior_high_school"), true);
+  assert.equal(isUnsafeJuniorHighSchoolAlias("塩尻広陵中学校", "広陵中学校", "junior_high_school"), true);
+
+  // Safe qualified aliases remain allowed
+  assert.equal(isUnsafeJuniorHighSchoolAlias("出雲市立河南中学校", "出雲市立河南中", "junior_high_school"), false);
+  assert.equal(isUnsafeJuniorHighSchoolAlias("十日町市立吉田中学校", "十日町吉田中", "junior_high_school"), false);
+  assert.equal(isUnsafeJuniorHighSchoolAlias("盛岡市立河南中学校", "盛岡河南中学校", "junior_high_school"), false);
+  assert.equal(isUnsafeJuniorHighSchoolAlias("吉川市立南中学校", "吉川南中学校", "junior_high_school"), false);
+  assert.equal(isUnsafeJuniorHighSchoolAlias("あきる野市立西中学校", "あきる野西中学校", "junior_high_school"), false);
+  assert.equal(isUnsafeJuniorHighSchoolAlias("金沢学院大学附属中学校", "金沢学院中", "junior_high_school"), false);
+  assert.equal(isUnsafeJuniorHighSchoolAlias("高田高校", "高田高", "high_school"), false);
+
+  assert.deepEqual(
+    safeOrganizationAliases({
+      nameJa: "出雲市立河南中学校",
+      type: "junior_high_school",
+      aliases: ["河南中", "河南中学校", "出雲河南中"],
+    }),
+    ["出雲河南中"],
+  );
+
+  assert.equal(canonicalPrefectureLabel("岩手県"), "岩手");
+  assert.equal(canonicalPrefectureLabel("学連"), undefined);
+  assert.equal(hasPrefectureConflict(["岩手"], "島根県"), true);
+  assert.equal(hasPrefectureConflict(["島根"], "島根県"), false);
+  assert.equal(hasPrefectureConflict(["学連"], "島根県"), false);
 });

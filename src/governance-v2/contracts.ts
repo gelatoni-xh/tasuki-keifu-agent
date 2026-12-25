@@ -392,6 +392,7 @@ export type Org = {
   slug: string;
   nameJa: string;
   type: (typeof orgTypes)[number];
+  prefecture?: string | null;
   updatedAt?: string;
   aliases?: string[];
 };

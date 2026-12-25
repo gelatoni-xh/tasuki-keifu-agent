@@ -6,6 +6,7 @@ import { evidenceSchema, RULE_VERSION } from "./contracts.js";
 import type { GovernanceDB } from "./database.js";
 import {
   isDnsRow,
+  isUnsafeJuniorHighSchoolAlias,
   markMillis,
   normalizeName,
   normalizePersonDisplayNameJa,
@@ -828,7 +829,7 @@ export async function executeResolutionFile(
           }
           case "bind_race_result_organization": {
             const org = (
-              await c.query('SELECT id,"nameJa" FROM public."Organization" WHERE id=$1 FOR UPDATE', [
+              await c.query('SELECT id,"nameJa",type FROM public."Organization" WHERE id=$1 FOR UPDATE', [
                 decision.organizationId,
               ])
             ).rows[0];
@@ -849,7 +850,10 @@ export async function executeResolutionFile(
                 `Some RaceResult IDs were not found (expected ${new Set(decision.raceResultIds).size}, updated ${updated.rowCount ?? 0})`,
               );
             }
-            if (decision.addNameVariant) {
+            if (
+              decision.addNameVariant &&
+              !(org.type === "junior_high_school" && isUnsafeJuniorHighSchoolAlias(org.nameJa, decision.addNameVariant, org.type))
+            ) {
               await c.query(
                 `INSERT INTO public."NameVariant" (id,value,type,"organizationId","sourceId","updatedAt")
                  VALUES($1,$2,'media',$3,$4,clock_timestamp()) ON CONFLICT(id) DO NOTHING`,

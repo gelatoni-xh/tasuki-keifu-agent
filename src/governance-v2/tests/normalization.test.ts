@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { BusinessWriter } from "../writer.js";
+import { BusinessWriter, mergeEntities } from "../writer.js";
 import type { GovernanceDB } from "../database.js";
 import type { PoolClient } from "pg";
 import { MemorySaver } from "@langchain/langgraph";
@@ -1140,4 +1140,215 @@ test("cross-federation university branches never match main campus or attach gen
     },
   );
   assert.deepEqual(seenNetAllowed, []);
+});
+
+test("bare junior high school names never auto-misbind across prefectures or attach unsafe aliases", async () => {
+  const data = input();
+  data.organizations = [
+    { key: "iwate-team", name: "岩手県", type: "prefecture_representative" },
+    { key: "kanan-bare", name: "河南中", type: "junior_high_school" },
+    { key: "kanan-unknown", name: "河南中", type: "unknown" },
+    { key: "yoshida-shizuoka", name: "吉田町立吉田中学校", type: "junior_high_school" },
+    { key: "morioka-kanan-qual", name: "盛岡河南中学校", type: "junior_high_school" },
+  ];
+  data.rows = [
+    {
+      key: "r-sasaki",
+      name: "佐々木塁",
+      organizationKey: "iwate-team",
+      registeredPrefecture: "岩手",
+      mark: "8:55",
+      memberships: [{ organizationKey: "kanan-bare", type: "enrolled", endState: "unknown" }],
+      pbs: [],
+    },
+  ];
+  const ctx: Context = {
+    ...context(),
+    organizations: [
+      {
+        id: "org-izumo-kanan",
+        slug: "izumo-kanan-jhs",
+        nameJa: "出雲市立河南中学校",
+        prefecture: "島根県",
+        aliases: ["河南中", "河南中学校"],
+        type: "junior_high_school",
+      },
+      {
+        id: "org-ureshino-yoshida",
+        slug: "ureshino-yoshida-jhs",
+        nameJa: "嬉野市立吉田中学校",
+        prefecture: "佐賀県",
+        aliases: ["吉田中", "吉田町立吉田中学校"],
+        type: "junior_high_school",
+      },
+      {
+        id: "org-morioka-kanan",
+        slug: "morioka-kanan-jhs",
+        nameJa: "盛岡市立河南中学校",
+        prefecture: "岩手県",
+        aliases: ["盛岡河南中学校"],
+        type: "junior_high_school",
+      },
+      {
+        id: "org-iwate",
+        slug: "iwate",
+        nameJa: "岩手県",
+        type: "prefecture_representative",
+      },
+    ],
+    sourceMappings: [
+      {
+        sourceId: data.sourceId,
+        entityType: "organization",
+        sourceKey: "org:河南中",
+        organizationId: "org-izumo-kanan",
+      },
+    ],
+    people: [],
+    historicalResults: [],
+  };
+
+  let researchCalls = 0;
+  const res = await normalizeOrganizations("b1", data, ctx, async () => {
+    researchCalls++;
+    return {
+      answer: {
+        verdict: "match",
+        targetId: "org-izumo-kanan",
+        duplicateIds: [],
+        reason: "wrong cross-prefecture match",
+        evidence: [],
+        corrections: [],
+        split: null,
+      },
+      evidence: [],
+    };
+  });
+
+  // 1. Bare 河南中 (Iwate runner) never binds to 島根県 出雲市立河南中学校, even with poisoned alias & bare sourceMapping
+  assert.notEqual(res.organizationMap["kanan-bare"], "org-izumo-kanan");
+  // 2. unknown 河南中 never auto-reuses 出雲市立河南中学校 (stays snapshot-only)
+  assert.equal(res.organizationMap["kanan-unknown"], undefined);
+  // 3. 吉田町立吉田中学校 never binds to 嬉野市立吉田中学校 despite poisoned alias
+  assert.notEqual(res.organizationMap["yoshida-shizuoka"], "org-ureshino-yoshida");
+  // 4. Safe municipality-qualified alias 盛岡河南中学校 still matches 盛岡市立河南中学校 deterministically
+  assert.equal(res.organizationMap["morioka-kanan-qual"], "org-morioka-kanan");
+  // 5. No unsafe bare JHS name_variant or bare source_mapping is emitted for Izumo / Ureshino
+  assert.equal(
+    res.changes.some((c) => c.operation.kind === "name_variant" && c.operation.targetId === "org-izumo-kanan"),
+    false,
+  );
+  assert.equal(
+    res.changes.some((c) => c.operation.kind === "name_variant" && c.operation.targetId === "org-ureshino-yoshida"),
+    false,
+  );
+  assert.equal(researchCalls, 0);
+
+  // 6. When LLM/override somehow tries to bind a bare JHS with prefecture conflict or distinct municipality, guards reject it
+  const overrideRes = await normalizeOrganizations(
+    "b1",
+    data,
+    ctx,
+    async () => ({ stopReason: "pending", evidence: [] }),
+    false,
+    {
+      "kanan-bare": "org-izumo-kanan",
+      "yoshida-shizuoka": "org-ureshino-yoshida",
+    },
+  );
+  assert.notEqual(overrideRes.organizationMap["kanan-bare"], "org-izumo-kanan");
+  assert.notEqual(overrideRes.organizationMap["yoshida-shizuoka"], "org-ureshino-yoshida");
+
+  // 7. Adjudication and network research also strip conflicting municipality & prefecture JHS candidates
+  const state = initialNormalization();
+  state.requests["organization_identity:kanan-bare"] = {
+    kind: "organization_identity",
+    subjectRef: "kanan-bare",
+    question: "check",
+    context: { input: data.organizations[1], candidates: [ctx.organizations[0]], associatedPrefectures: ["岩手"] },
+    allowedIds: ["org-izumo-kanan"],
+  };
+  state.pendingOrganizationKeys = ["kanan-bare", "yoshida-shizuoka"];
+  state.requests["organization_identity:yoshida-shizuoka"] = {
+    kind: "organization_identity",
+    subjectRef: "yoshida-shizuoka",
+    question: "check",
+    context: { input: data.organizations[3], candidates: [ctx.organizations[1]] },
+    allowedIds: ["org-ureshino-yoshida"],
+  };
+  const seenAllowedBySubject: Record<string, string[]> = {};
+  await researchOrganizations(data, ctx, state, res, async (req) => {
+    seenAllowedBySubject[req.subjectRef] = req.allowedIds;
+    return {
+      answer: { verdict: "distinct", targetId: null, duplicateIds: [], reason: "distinct", evidence: [], corrections: [], split: null },
+      evidence: [{ url: "https://example.org/jhs", quote: "distinct school" }],
+    };
+  });
+  assert.deepEqual(seenAllowedBySubject["kanan-bare"], []);
+  assert.deepEqual(seenAllowedBySubject["yoshida-shizuoka"], []);
+});
+
+test("mergeEntities skips unsafe bare JHS NameVariant and shortName while keeping former slug redirect", async () => {
+  const queries: Array<{ sql: string; params?: unknown[] }> = [];
+  const fakeClient = {
+    query: async (sql: string, params?: unknown[]) => {
+      queries.push({ sql, params });
+      if (sql.includes('FROM public."Organization" WHERE id=ANY')) {
+        return {
+          rowCount: 2,
+          rows: [
+            {
+              id: "org-canon",
+              slug: "izumo-kanan-jhs",
+              nameJa: "出雲市立河南中学校",
+              type: "junior_high_school",
+              shortName: null,
+            },
+            {
+              id: "org-dup",
+              slug: "jhs-kanan",
+              nameJa: "河南中",
+              type: "junior_high_school",
+              shortName: "河南中",
+            },
+          ],
+        };
+      }
+      return { rowCount: 0, rows: [] };
+    },
+  } as unknown as PoolClient;
+
+  await mergeEntities(fakeClient, {
+    kind: "merge_organization",
+    canonicalId: "org-canon",
+    duplicateId: "org-dup",
+    evidence: [{ sourceKey: "test", quote: "verified same school" }],
+  });
+
+  // Bare text NameVariant (without language='slug') MUST NOT be inserted
+  assert.equal(
+    queries.some(
+      (q) =>
+        q.sql.includes('INSERT INTO public."NameVariant"') &&
+        !q.sql.includes("language") &&
+        q.params?.includes("河南中"),
+    ),
+    false,
+  );
+  // Unsafe bare shortName MUST NOT be copied onto canonical
+  assert.equal(
+    queries.some((q) => q.sql.includes('SET "shortName"=COALESCE')),
+    false,
+  );
+  // Former slug redirect (language='slug') MUST still be recorded
+  assert.equal(
+    queries.some(
+      (q) =>
+        q.sql.includes('INSERT INTO public."NameVariant"') &&
+        q.sql.includes("language") &&
+        q.params?.includes("jhs-kanan") &&
+        q.params?.includes("slug"),
+    ),
+    true,
+  );
 });

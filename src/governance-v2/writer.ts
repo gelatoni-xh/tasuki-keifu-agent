@@ -13,6 +13,7 @@ import { GovernanceDB, iso, StalePlanError, type Task } from "./database.js";
 import {
   canFoldMembershipDuplicate,
   isSchoolAttendanceDuplicateType,
+  isUnsafeJuniorHighSchoolAlias,
   markMillis,
   normalizeName,
   normalizePersonDisplayNameJa,
@@ -806,6 +807,7 @@ async function merge(
           [op.canonicalId, op.duplicateId],
         )
       ).rowCount ?? 0;
+  const canonical = entities.find((e) => e.id === op.canonicalId);
   const profileFields = person
     ? [
         "displayNameKana",
@@ -829,16 +831,33 @@ async function merge(
         "prefecture",
         "websiteUrl",
       ];
-  for (const field of profileFields)
+  for (const field of profileFields) {
+    if (
+      !person &&
+      field === "shortName" &&
+      canonical?.type === "junior_high_school" &&
+      typeof duplicate.shortName === "string" &&
+      isUnsafeJuniorHighSchoolAlias(canonical.nameJa, duplicate.shortName, canonical.type)
+    ) {
+      continue;
+    }
     await c.query(
       `UPDATE public."${table}" canonical SET "${field}"=COALESCE(canonical."${field}",duplicate."${field}") FROM public."${table}" duplicate WHERE canonical.id=$1 AND duplicate.id=$2`,
       [op.canonicalId, op.duplicateId],
     );
+  }
   const name = person ? duplicate.displayNameJa : duplicate.nameJa;
-  await c.query(
-    `INSERT INTO public."NameVariant" (id,value,type,"${column}","updatedAt") VALUES($1,$2,'former',$3,clock_timestamp())`,
-    [randomUUID(), name, op.canonicalId],
-  );
+  const skipFormerTextAlias =
+    !person &&
+    canonical?.type === "junior_high_school" &&
+    typeof name === "string" &&
+    isUnsafeJuniorHighSchoolAlias(canonical.nameJa, name, canonical.type);
+  if (!skipFormerTextAlias) {
+    await c.query(
+      `INSERT INTO public."NameVariant" (id,value,type,"${column}","updatedAt") VALUES($1,$2,'former',$3,clock_timestamp())`,
+      [randomUUID(), name, op.canonicalId],
+    );
+  }
   if (person && duplicate.slug) {
     await recordFormerPersonSlug(c, op.canonicalId, duplicate.slug);
   } else if (!person && duplicate.slug) {

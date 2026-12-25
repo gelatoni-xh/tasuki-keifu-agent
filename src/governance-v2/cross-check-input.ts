@@ -12,12 +12,15 @@ type HistoricalResult = NonNullable<Context["historicalResults"]>[number];
 type HistoricalReference = NonNullable<Context["historicalReferences"]>[number];
 import type { NormalizationState } from "./normalization.js";
 import {
+  isDistinctJuniorHighSchoolConflict,
   isExactPersonDisplayNameMatch,
   isFormalOrganizationType,
   isOrganizationAbbreviationRecallMatch,
+  isUnsafeJuniorHighSchoolAlias,
   createPeopleRecallFinder,
   normalizeName,
   normalizeOrganizationName,
+  safeOrganizationAliases,
 } from "./rules.js";
 
 const MAX_FOCUS_HISTORICAL_RESULTS_PER_PERSON = 6;
@@ -55,11 +58,12 @@ export function compactPersonForLlm(person: Person) {
 }
 
 export function compactOrganizationForLlm(org: Org) {
-  const aliases = dedupeAliases(org.aliases ?? [], [org.nameJa]);
+  const aliases = dedupeAliases(safeOrganizationAliases(org), [org.nameJa]);
   return {
     id: org.id,
     nameJa: org.nameJa,
     type: org.type,
+    ...(org.prefecture ? { prefecture: org.prefecture } : {}),
     ...(aliases.length ? { aliases } : {}),
   };
 }
@@ -246,7 +250,9 @@ export function buildCrossCheckInput(input: BatchInput, ctx: Context,
     const name = normalizeName(org.name);
     const candidates = ctx.organizations.filter(o =>
       (org.type === "unknown" || o.type === "unknown" || o.type === org.type) &&
-      ([o.nameJa, ...(o.aliases ?? [])].some(n =>
+      !isDistinctJuniorHighSchoolConflict(org.name, o.nameJa, o.type) &&
+      !(o.type === "junior_high_school" && isUnsafeJuniorHighSchoolAlias(o.nameJa, org.name, o.type)) &&
+      ([o.nameJa, ...safeOrganizationAliases(o)].some(n =>
           normalizeOrganizationName(n) === normalizeOrganizationName(org.name) ||
           isOrganizationAbbreviationRecallMatch(org.name, n, o.type)) ||
         (!!org.slug && o.slug === org.slug) || (!!name && normalizeName(o.nameJa).startsWith(name.slice(0, 2)))));

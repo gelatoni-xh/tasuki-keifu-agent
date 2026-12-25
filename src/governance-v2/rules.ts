@@ -1,6 +1,7 @@
 // 修改被 Graph 使用的基础规则时，主动提醒用户核对观测页对应节点的三语规则说明。
 // 阶段性调整可暂缓同步，待发布版本确定后再检查实际 diff。
 import { createHash } from "node:crypto";
+import { canonicalAssociation } from "./registration.js";
 import type { Basis, Membership, Window } from "./contracts.js";
 
 export function canonicalJson(value: unknown): string {
@@ -116,6 +117,163 @@ export function isDistinctUniversityBranchConflict(
   const right = universityBranchQualifier(candidateName, organizationType);
   if (!left && !right) return false;
   return left !== right;
+}
+
+const JHS_MUNI_LIT_RE = /^(.+?)(?:市立|町立|村立|区立|組合立)(.+)$/u;
+const JHS_MUNI_NOLIT_RE = /^(.{2,}?)市(.+?)(?:中学校|中学|中)$/u;
+const JHS_QUALIFIED_NON_MUNI_RE =
+  /(?:県立|府立|都立|道立|国立|附属|付属|学院|学園|大学|中等教育|中等|開誠館|日体|秀英|東明館|星稜|長聖|育英)/u;
+
+export function canonicalPrefectureLabel(
+  raw: string | null | undefined,
+): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.normalize("NFKC").trim();
+  if (!trimmed) return undefined;
+  const direct = canonicalAssociation(trimmed);
+  if (direct && direct !== "学連") return direct;
+  const prefixed = trimmed.match(PREFECTURE_PREFIX_RE)?.[1];
+  if (prefixed) {
+    const norm = canonicalAssociation(prefixed);
+    if (norm && norm !== "学連") return norm;
+  }
+  return undefined;
+}
+
+export function prefectureFromOrganizationName(
+  rawName: string,
+): string | undefined {
+  const match = rawName.normalize("NFKC").trim().match(PREFECTURE_PREFIX_RE);
+  return match ? canonicalPrefectureLabel(match[1]) : undefined;
+}
+
+export function hasPrefectureConflict(
+  inputPrefectures: readonly string[],
+  candidatePrefecture: string | null | undefined,
+): boolean {
+  const cand = canonicalPrefectureLabel(candidatePrefecture);
+  if (!cand) return false;
+  const normalizedInputs = inputPrefectures
+    .map((p) => canonicalPrefectureLabel(p))
+    .filter((p): p is string => !!p);
+  if (!normalizedInputs.length) return false;
+  return !normalizedInputs.includes(cand);
+}
+
+/**
+ * Extract the municipality stem from a Japanese junior high school name such as
+ * 出雲市立河南中学校 -> 出雲, 吉田町立吉田中学校 -> 吉田, 福井市足羽第一中学校 -> 福井.
+ * Returns undefined for unqualified bare names (河南中, 高田中学校, 市立守山).
+ */
+export function juniorHighSchoolMunicipalityPrefix(
+  rawName: string,
+): string | undefined {
+  const trimmed = rawName.normalize("NFKC").trim();
+  if (!trimmed) return undefined;
+  const lit = trimmed.match(JHS_MUNI_LIT_RE);
+  if (lit) {
+    const prefix = lit[1].trim();
+    return prefix || undefined;
+  }
+  const nolit = trimmed.match(JHS_MUNI_NOLIT_RE);
+  if (nolit && !nolit[2].startsWith("立")) {
+    const head = nolit[1].trim();
+    if (/[一二三四五六七八九十廿]日$/u.test(head)) return `${head}市`;
+    return head;
+  }
+  return undefined;
+}
+
+export function isBareJuniorHighSchoolName(rawName: string): boolean {
+  const trimmed = rawName.normalize("NFKC").trim();
+  if (!trimmed) return false;
+  if (juniorHighSchoolMunicipalityPrefix(trimmed)) return false;
+  if (JHS_QUALIFIED_NON_MUNI_RE.test(trimmed)) return false;
+  return true;
+}
+
+/**
+ * Junior high schools with different explicit municipality prefixes
+ * (e.g. 吉田町立吉田中学校 vs 嬉野市立吉田中学校, 川崎市立川中島中学校 vs 長野市立川中島中学校)
+ * are always distinct schools and must never match or alias into each other.
+ */
+export function isDistinctJuniorHighSchoolConflict(
+  inputName: string,
+  candidateName: string,
+  organizationType?: string,
+): boolean {
+  if (
+    organizationType &&
+    organizationType !== "junior_high_school" &&
+    organizationType !== "unknown"
+  ) {
+    return false;
+  }
+  const left = juniorHighSchoolMunicipalityPrefix(inputName);
+  const right = juniorHighSchoolMunicipalityPrefix(candidateName);
+  if (!left || !right) return false;
+  return normalizeSearchName(left) !== normalizeSearchName(right);
+}
+
+/**
+ * Returns true if `alias` is an unsafe unqualified/bare or conflicting-municipality
+ * alias for a junior high school `canonicalName` (e.g. 河南中 on 出雲市立河南中学校,
+ * 吉田中 on 吉田町立吉田中学校, 市立守山 on 守山市立守山中学校).
+ * Safe municipality-qualified aliases like 十日町吉田中 on 十日町市立吉田中学校 or
+ * 盛岡河南中学校 on 盛岡市立河南中学校 remain allowed.
+ */
+export function isUnsafeJuniorHighSchoolAlias(
+  canonicalName: string,
+  alias: string,
+  organizationType?: string,
+): boolean {
+  if (organizationType && organizationType !== "junior_high_school") {
+    return false;
+  }
+  const trimmedAlias = alias.normalize("NFKC").trim();
+  const trimmedCanon = canonicalName.normalize("NFKC").trim();
+  if (!trimmedAlias || !trimmedCanon) return false;
+  if (normalizeOrganizationName(trimmedCanon) === normalizeOrganizationName(trimmedAlias)) {
+    return false;
+  }
+  if (isDistinctJuniorHighSchoolConflict(trimmedAlias, trimmedCanon, "junior_high_school")) {
+    return true;
+  }
+  if (juniorHighSchoolMunicipalityPrefix(trimmedAlias)) {
+    return false;
+  }
+  if (JHS_QUALIFIED_NON_MUNI_RE.test(trimmedAlias)) {
+    return false;
+  }
+  const canonMuni = juniorHighSchoolMunicipalityPrefix(trimmedCanon);
+  const aliasCore = normalizeOrganizationName(trimmedAlias).replace(/中$/u, "");
+  if (canonMuni) {
+    const normMuni = normalizeSearchName(canonMuni);
+    if (normMuni.length >= 2 && aliasCore.startsWith(normMuni) && aliasCore.length > normMuni.length) {
+      return false;
+    }
+    return true;
+  }
+  const canonCore = normalizeOrganizationName(trimmedCanon).replace(/中$/u, "");
+  if (
+    aliasCore.length > 0 &&
+    canonCore.length > aliasCore.length &&
+    canonCore.endsWith(aliasCore) &&
+    canonCore.length - aliasCore.length >= 2
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function safeOrganizationAliases(org: {
+  nameJa: string;
+  type: string;
+  aliases?: string[];
+}): string[] {
+  const aliases = org.aliases ?? [];
+  if (org.type !== "junior_high_school") return aliases;
+  return aliases.filter((a) => !isUnsafeJuniorHighSchoolAlias(org.nameJa, a, org.type));
 }
 
 export function inferOrganizationTypeFromName(
