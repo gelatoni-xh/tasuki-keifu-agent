@@ -65,6 +65,59 @@ export function stripOrganizationPrefixForRecall(raw: string): string {
     .trim();
 }
 
+const UNIVERSITY_REGIONAL_BRANCH_RE =
+  /(?:大学|大)(九州|札幌|北海道オホーツク|北海道|オホーツク|関西|関東|東北|北信越|中四国|中国四国|工学部|獣医学部|医学部|二部)(?:キャンパス|校舎|陸上競技部|陸上部|駅伝部)?$/u;
+
+export function universityBranchQualifier(
+  rawName: string,
+  organizationType?: string,
+): string | undefined {
+  if (
+    organizationType &&
+    organizationType !== "university" &&
+    organizationType !== "unknown"
+  ) {
+    return undefined;
+  }
+  const norm = normalizeSearchName(rawName);
+  if (
+    !norm ||
+    /(高校|高等学校|高$|高専|付属|附属|中等|中学校|中学|グループ|病院|医療)/u.test(
+      norm,
+    )
+  ) {
+    return undefined;
+  }
+  const match = norm.match(UNIVERSITY_REGIONAL_BRANCH_RE);
+  if (!match) return undefined;
+  return match[1] === "オホーツク" ? "北海道オホーツク" : match[1];
+}
+
+/**
+ * Cross-regional-federation university branches and independent faculty teams
+ * (e.g. 東海大学九州 vs 東海大学, 日本大学工学部 vs 日本大学, 近畿大学工学部 vs 近畿大学,
+ * 東京農業大学北海道オホーツク vs 東京農業大学, 放送大学関西 vs 放送大学)
+ * are distinct registered athletic teams and must never match or alias into
+ * the main campus or a different branch.
+ */
+export function isDistinctUniversityBranchConflict(
+  inputName: string,
+  candidateName: string,
+  organizationType?: string,
+): boolean {
+  if (
+    organizationType &&
+    organizationType !== "university" &&
+    organizationType !== "unknown"
+  ) {
+    return false;
+  }
+  const left = universityBranchQualifier(inputName, organizationType);
+  const right = universityBranchQualifier(candidateName, organizationType);
+  if (!left && !right) return false;
+  return left !== right;
+}
+
 export function inferOrganizationTypeFromName(
   raw: string,
 ): "high_school" | "junior_high_school" | "university" | undefined {
@@ -73,7 +126,7 @@ export function inferOrganizationTypeFromName(
   if (/(高等学校|高校|高専|高)$/u.test(norm)) return "high_school";
   if (/(中学校|中学)$/u.test(norm) && !/(大学|高校)/u.test(norm)) return "junior_high_school";
   if (
-    /(大学院|大学)$/u.test(norm) &&
+    (/(大学院|大学)$/u.test(norm) || Boolean(universityBranchQualifier(raw))) &&
     !/(高校|高等学校|高$|高専|付属|附属|中等|グループ|病院|医療)/u.test(norm)
   ) {
     return "university";
@@ -145,6 +198,12 @@ export function isOrganizationAbbreviationRecallMatch(
   organizationType?: string,
 ): boolean {
   if (!["university", "high_school"].includes(organizationType ?? "")) return false;
+  if (
+    organizationType === "university" &&
+    isDistinctUniversityBranchConflict(inputName, candidateName, organizationType)
+  ) {
+    return false;
+  }
   const rawInput = inputName.normalize("NFKC").trim();
   const rawCand = candidateName.normalize("NFKC").trim();
   const inputAdmin = rawInput.match(/^(市立|県立|府立|都立)/u)?.[1];

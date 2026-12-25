@@ -4,7 +4,8 @@ import { BusinessWriter } from "../writer.js";
 import type { GovernanceDB } from "../database.js";
 import type { PoolClient } from "pg";
 import { MemorySaver } from "@langchain/langgraph";
-import { normalizePeople, governMemberships, buildPlan } from "../agents.js";
+import { normalizeOrganizations, normalizePeople, governMemberships, buildPlan } from "../agents.js";
+import { adjudicate, initialNormalization, researchOrganizations } from "../normalization.js";
 import { buildBatchGraph } from "../graph.js";
 import { batchInputSchema, manifestSchema, CONTRACT_VERSION, emptyMetrics, type Change, type Context } from "../contracts.js";
 import type { Researcher, ResearchRequest } from "../research.js";
@@ -1016,4 +1017,127 @@ test("writer preserves DNF team notes on leg batches and upgrades legacy empty s
   const teamInsert = calls.find((c) => c.sql.startsWith('INSERT INTO public."TeamCompetitionResult"'));
   assert.ok(teamInsert);
   assert.equal(teamInsert.params?.[7], "DNF");
+});
+
+test("cross-federation university branches never match main campus or attach generic aliases", async () => {
+  const data = input();
+  data.organizations = [
+    { key: "tokai-kyushu", name: "東海大学九州", type: "university" },
+    { key: "housou-main", name: "放送大学", type: "university" },
+    { key: "tokai-kyushu-short", name: "東海大九州", type: "university" },
+  ];
+  data.rows = [];
+  const ctx: Context = {
+    ...context(),
+    organizations: [
+      { id: "org-tokai", slug: "tokai-university", nameJa: "東海大学", aliases: ["東海大", "東海大学九州"], type: "university" },
+      { id: "org-housou-kansai", slug: "open-university-of-japan-kansai", nameJa: "放送大学関西", aliases: ["放送大学"], type: "university" },
+    ],
+    people: [],
+    historicalResults: [],
+  };
+  let researchCalls = 0;
+  const res = await normalizeOrganizations("b1", data, ctx, async () => {
+    researchCalls++;
+    return { answer: { verdict: "match", targetId: "org-tokai", duplicateIds: [], reason: "wrong merge", evidence: [], corrections: [], split: null }, evidence: [] };
+  });
+  assert.equal(researchCalls, 0);
+  assert.notEqual(res.organizationMap["tokai-kyushu"], "org-tokai");
+  assert.notEqual(res.organizationMap["housou-main"], "org-housou-kansai");
+  assert.equal(
+    res.changes.some((c) => c.operation.kind === "name_variant" && c.operation.targetId === "org-tokai"),
+    false,
+  );
+  assert.equal(
+    res.changes.some((c) => c.operation.kind === "name_variant" && c.operation.targetId === "org-housou-kansai"),
+    false,
+  );
+  assert.equal(
+    res.changes.some((c) => c.operation.kind === "create_organization" && c.operation.entity.nameJa === "東海大学九州"),
+    true,
+  );
+  assert.equal(
+    res.changes.some((c) => c.operation.kind === "create_organization" && c.operation.entity.nameJa === "放送大学"),
+    true,
+  );
+
+  // Even when a stored branch organization exists, its short form matches the branch and never the main campus
+  const ctxWithBranch: Context = {
+    ...ctx,
+    organizations: [
+      { id: "org-tokai", slug: "tokai-university", nameJa: "東海大学", aliases: ["東海大"], type: "university" },
+      { id: "org-tokai-kyushu", slug: "tokai-university-kyushu", nameJa: "東海大学九州", aliases: ["東海大九州"], type: "university" },
+    ],
+  };
+  const branchData = {
+    ...data,
+    organizations: [{ key: "tokai-kyushu-short", name: "東海大九州", type: "university" as const }],
+  };
+  const branchRes = await normalizeOrganizations("b2", branchData, ctxWithBranch, async () => {
+    throw new Error("should match branch deterministically");
+  });
+  assert.equal(branchRes.organizationMap["tokai-kyushu-short"], "org-tokai-kyushu");
+
+  // Adjudication and organization network research also exclude main-campus candidates for branch inputs
+  const state = initialNormalization();
+  state.issues = [{
+    issueKey: "org-variant-tokai-kyushu",
+    issueType: "organization_variant",
+    organizationKey: "tokai-kyushu",
+    personKeys: [],
+    suggestedAction: "review_organization",
+    evidenceRefs: ["source:tokai-kyushu"],
+    reason: "check scope",
+  }];
+  let seenAdjudicateAllowed: string[] = [];
+  const afterAdj = await adjudicate(
+    { ...data, organizations: [{ key: "tokai-kyushu", name: "東海大学九州", type: "university" }] },
+    ctx,
+    state,
+    res,
+    async (req) => {
+      const items = (req.context as { items?: Array<{ allowedIds: string[]; itemKey: string }> }).items ?? [];
+      seenAdjudicateAllowed = items.flatMap((i) => i.allowedIds);
+      return {
+        batchAnswer: {
+          items: items.map((i) => ({
+            itemKey: i.itemKey,
+            verdict: "distinct" as const,
+            targetId: null,
+            evidenceRefs: ["source:tokai-kyushu"],
+            reason: "独立学连分校",
+          })),
+        },
+        evidence: [],
+      };
+    },
+  );
+  assert.deepEqual(seenAdjudicateAllowed, []);
+  assert.equal(afterAdj.organizationOverrides["tokai-kyushu"], undefined);
+
+  // If a pending research request somehow still carried the main campus ID, researchOrganizations strips it
+  const netState = initialNormalization();
+  netState.pendingOrganizationKeys = ["tokai-kyushu"];
+  netState.requests["organization_identity:tokai-kyushu"] = {
+    kind: "organization_identity",
+    subjectRef: "tokai-kyushu",
+    question: "check",
+    context: {},
+    allowedIds: ["org-tokai"],
+  };
+  let seenNetAllowed: string[] = ["sentinel"];
+  await researchOrganizations(
+    { ...data, organizations: [{ key: "tokai-kyushu", name: "東海大学九州", type: "university" }] },
+    ctx,
+    netState,
+    res,
+    async (req) => {
+      seenNetAllowed = req.allowedIds;
+      return {
+        answer: { verdict: "distinct", targetId: null, duplicateIds: [], reason: "独立学连分校", evidence: [], corrections: [], split: null },
+        evidence: [{ url: "https://example.org/kyushu", quote: "東海大学九州" }],
+      };
+    },
+  );
+  assert.deepEqual(seenNetAllowed, []);
 });

@@ -20,6 +20,7 @@ import {
 import {
   expectedOrganizationTypesForCompetition,
   inferOrganizationTypeFromName,
+  isDistinctUniversityBranchConflict,
   isDnsRow,
   isFormalOrganizationType,
   isKanaKanjiSubsequenceMatch,
@@ -160,8 +161,19 @@ export async function normalizeOrganizations(
     )?.organizationId;
     const mappedOrg = rawMapped ? ctx.organizations.find((o) => o.id === rawMapped) : undefined;
     const mapped =
-      rawMapped && (!mappedOrg || (allowedByCompetition(org.key, mappedOrg.type) && isOrganizationNameCompatibleWithType(org.name, mappedOrg.type)))
+      rawMapped &&
+      (!mappedOrg ||
+        (allowedByCompetition(org.key, mappedOrg.type) &&
+          isOrganizationNameCompatibleWithType(org.name, mappedOrg.type) &&
+          !isDistinctUniversityBranchConflict(org.name, mappedOrg.nameJa, mappedOrg.type)))
         ? rawMapped
+        : undefined;
+    const rawOverride = overrides[org.key];
+    const overrideOrg = rawOverride ? ctx.organizations.find((o) => o.id === rawOverride) : undefined;
+    const safeOverride =
+      rawOverride &&
+      (!overrideOrg || !isDistinctUniversityBranchConflict(org.name, overrideOrg.nameJa, overrideOrg.type))
+        ? rawOverride
         : undefined;
     if (org.type === "unknown") {
       // Option A: unknown organizations first look up existing formal organizations by
@@ -172,7 +184,8 @@ export async function normalizeOrganizations(
             o.id === mapped &&
             isFormalOrganizationType(o.type) &&
             allowedByCompetition(org.key, o.type) &&
-            isOrganizationNameCompatibleWithType(org.name, o.type),
+            isOrganizationNameCompatibleWithType(org.name, o.type) &&
+            !isDistinctUniversityBranchConflict(org.name, o.nameJa, o.type),
         )
         ? mapped
         : undefined;
@@ -181,6 +194,7 @@ export async function normalizeOrganizations(
           isFormalOrganizationType(o.type) &&
           allowedByCompetition(org.key, o.type) &&
           isOrganizationNameCompatibleWithType(org.name, o.type) &&
+          !isDistinctUniversityBranchConflict(org.name, o.nameJa, o.type) &&
           [o.nameJa, ...(o.aliases ?? [])].some(
             (n) =>
               normalizeOrganizationName(n) ===
@@ -188,7 +202,7 @@ export async function normalizeOrganizations(
           ),
       );
       const formalId =
-        overrides[org.key] ??
+        safeOverride ??
         formalMapped ??
         (formalMatches.length === 1 ? formalMatches[0].id : undefined);
       if (!formalId) continue;
@@ -196,6 +210,7 @@ export async function normalizeOrganizations(
       if (
         canonical &&
         isOrganizationNameCompatibleWithType(org.name, canonical.type) &&
+        !isDistinctUniversityBranchConflict(org.name, canonical.nameJa, canonical.type) &&
         normalizeName(canonical.nameJa) !== name &&
         !canonical.aliases?.some((v) => normalizeName(v) === name)
       ) {
@@ -243,6 +258,7 @@ export async function normalizeOrganizations(
       (o) =>
         allowedByCompetition(org.key, o.type) &&
         isOrganizationNameCompatibleWithType(org.name, o.type) &&
+        !isDistinctUniversityBranchConflict(org.name, o.nameJa, o.type) &&
         [o.nameJa, ...(o.aliases ?? [])].some(
           (n) =>
             normalizeOrganizationName(n) ===
@@ -251,7 +267,7 @@ export async function normalizeOrganizations(
         (o.type === "unknown" || o.type === effectiveOrgType),
     );
     let id: string | undefined =
-      overrides[org.key] ?? mapped ??
+      safeOverride ?? mapped ??
       resolved.get(identity) ??
       (candidates.length === 1 ? candidates[0].id : undefined);
     if (forceReview.has(org.key)) id = undefined;
@@ -261,6 +277,7 @@ export async function normalizeOrganizations(
         (o) =>
           allowedByCompetition(org.key, o.type) &&
           isOrganizationNameCompatibleWithType(org.name, o.type) &&
+          !isDistinctUniversityBranchConflict(org.name, o.nameJa, o.type) &&
           (o.slug === org.slug ||
             [o.nameJa, ...(o.aliases ?? [])].some(n => (normalizeName(n).startsWith(name.slice(0, 2)) ||
               (strippedName.length >= 2 && normalizeName(stripOrganizationPrefixForRecall(n)).startsWith(strippedName.slice(0, 2))) ||
@@ -284,8 +301,13 @@ export async function normalizeOrganizations(
           },
           out.metrics,
         );
-        if (r.answer?.verdict === "match" && r.answer.targetId)
-          id = r.answer.targetId;
+        const matchedRecalled = r.answer?.targetId ? recalled.find((o) => o.id === r.answer!.targetId) : undefined;
+        if (
+          r.answer?.verdict === "match" &&
+          matchedRecalled &&
+          !isDistinctUniversityBranchConflict(org.name, matchedRecalled.nameJa, matchedRecalled.type)
+        )
+          id = matchedRecalled.id;
         else if (r.answer?.verdict !== "distinct")
           out.findings.push(
             unresolved(
@@ -352,6 +374,7 @@ export async function normalizeOrganizations(
     if (
       canonical &&
       isOrganizationNameCompatibleWithType(org.name, canonical.type) &&
+      !isDistinctUniversityBranchConflict(org.name, canonical.nameJa, canonical.type) &&
       normalizeName(canonical.nameJa) !== name &&
       !canonical.aliases?.some((v) => normalizeName(v) === name)
     )

@@ -15,6 +15,7 @@ import {
   compactRowForLlm,
 } from "./cross-check-input.js";
 import {
+  isDistinctUniversityBranchConflict,
   isExactPersonDisplayNameMatch,
   isFormalOrganizationType,
   isOrganizationAbbreviationRecallMatch,
@@ -550,6 +551,25 @@ function requireBatch(outcome: ResearchOutcome, requests: ResearchRequest[], ctx
         item.verdict = "unresolved";
         item.targetId = null;
         item.reason = `${reason} 原因：${item.reason}`;
+      } else if (request.kind === "organization_identity") {
+        const inputOrg = (request.context as { input?: { name?: string; type?: string } }).input;
+        const targetOrg = ctx.organizations.find(o => o.id === item.targetId);
+        if (inputOrg?.name && targetOrg && isDistinctUniversityBranchConflict(inputOrg.name, targetOrg.nameJa, targetOrg.type)) {
+          (metrics && (metrics.normalizationWarnings ??= []))?.push({
+            itemKey: item.itemKey,
+            code: "organization_branch_conflict",
+            ignoredTargetId: item.targetId!,
+            reason: item.reason,
+          });
+          item.verdict = "distinct";
+          item.targetId = null;
+          item.reason = `跨地方学连大学分校区/独立学部队与候选主校区或异分校冲突，保持独立组织；原结论：${item.reason}`;
+        } else if (!item.evidenceRefs.length) {
+          (metrics && (metrics.normalizationWarnings ??= []))?.push({ itemKey: item.itemKey,
+            code: "organization_match_missing_evidence", ignoredTargetId: item.targetId! });
+          item.verdict = "unresolved"; item.targetId = null;
+          item.reason = `缺少组织独立证据，保留待复核；${item.reason}`;
+        }
       } else if (!item.evidenceRefs.length && request.kind !== "person_identity") {
         (metrics && (metrics.normalizationWarnings ??= []))?.push({ itemKey: item.itemKey,
           code: "organization_match_missing_evidence", ignoredTargetId: item.targetId! });
@@ -584,7 +604,7 @@ export async function lightBatch(domain: "organization" | "person", state: Norma
     const outcomes = await mapWithConcurrency(chunks, concurrency, async (chunk, chunkIdx) =>
       research({ kind: "normalization_light",
         subjectRef: chunks.length > 1 ? `${domain}#${chunkIdx + 1}/${chunks.length}` : domain,
-        question: "整组全量 unresolved，一次逐项判断。仅基于证据匹配普通变体/身份；日本高校与大学的常见简称（如〇〇大一/二/三、〇〇商/工/農、創大/駒大高、県名・前缀、私立前缀、高校/高后缀及鷗/鴎、澤/沢异体字）可判定为同一学校变体，但市立与県立、不同地区同名校仍须严格区分；同名或同所属本身不足以确认同人；person match必须引用属于targetId的result/reference/membership独立证据（显式生日一致除外），不能只引用本次source；DNS报名可作为身份依据但不代表出场；不同出生日期不可match；不合并拆分。" + (domain === "person" ? PERSON_TRIAGE_QUESTION : ""),
+        question: "整组全量 unresolved，一次逐项判断。仅基于证据匹配普通变体/身份；日本高校与大学的常见简称（如〇〇大一/二/三、〇〇商/工/農、創大/駒大高、県名・前缀、私立前缀、高校/高后缀及鷗/鴎、澤/沢异体字）可判定为同一学校变体，但市立与県立、不同地区同名校、以及跨地方学连独立注册参赛的大学分校区/独立学部队（如東海大学九州、東海大学札幌、日本大学工学部、近畿大学工学部、東京農業大学北海道オホーツク、放送大学関西、北里大学獣医学部）与主校区仍须严格区分（判distinct）；同名或同所属本身不足以确认同人；person match必须引用属于targetId的result/reference/membership独立证据（显式生日一致除外），不能只引用本次source；DNS报名可作为身份依据但不代表出场；不同出生日期不可match；不合并拆分。" + (domain === "person" ? PERSON_TRIAGE_QUESTION : ""),
         context: { items: itemsFor(chunk, ctx) }, allowedIds: [], allowNetwork: false,
       }, metrics),
     );
@@ -844,6 +864,7 @@ export async function adjudicate(input: BatchInput, ctx: Context, state: Normali
     // Independent organization-only evidence. No tentative person assignments are supplied.
     const candidates = ctx.organizations.filter(o =>
       (org.type === "unknown" || o.type === "unknown" || o.type === org.type) &&
+      !isDistinctUniversityBranchConflict(org.name, o.nameJa, o.type) &&
       [o.nameJa, ...(o.aliases ?? [])].some(n =>
         normalizeName(n).slice(0, 2) === normalizeName(org.name).slice(0, 2) ||
         isOrganizationAbbreviationRecallMatch(org.name, n, o.type)));
@@ -857,7 +878,7 @@ export async function adjudicate(input: BatchInput, ctx: Context, state: Normali
     const outcomes = await mapWithConcurrency(chunks, concurrency, async (chunk, chunkIdx) =>
       research({ kind: "organization_adjudication",
         subjectRef: chunks.length > 1 ? `${input.raceSlug}#${chunkIdx + 1}/${chunks.length}` : input.raceSlug,
-        question: "一次组织补充裁决。仅根据组织名称及独立来源确认普通变体；不能使用选手同人判断作为组织相同的证据；不足则unresolved。",
+        question: "一次组织补充裁决。仅根据组织名称及独立来源确认普通变体；跨地方学连独立参赛的大学分校区或独立学部队（如東海大学九州、東海大学札幌、日本大学工学部、近畿大学工学部、東京農業大学北海道オホーツク、放送大学関西、北里大学獣医学部）须判distinct，不得并入主校区；不能使用选手同人判断作为组织相同的证据；不足则unresolved。",
         context: { items: itemsFor(chunk, orgOnlyCtx) }, allowedIds: [], allowNetwork: false,
       }, resolution.metrics),
     );
@@ -898,10 +919,12 @@ export async function researchOrganizations(input: BatchInput, ctx: Context, sta
   const entries = keys.map(key => {
     const org = input.organizations.find(o => o.key === key)!;
     const saved = state.requests[`organization_identity:${key}`];
-    const candidates = ctx.organizations.filter(o => saved?.allowedIds.includes(o.id));
+    const candidates = ctx.organizations.filter(o =>
+      saved?.allowedIds.includes(o.id) &&
+      !isDistinctUniversityBranchConflict(org.name, o.nameJa, o.type));
     const request: ResearchRequest = boundOrganizationResearchRequest({
       kind: "organization_identity", subjectRef: key, allowNetwork: true,
-      question: "联网核验单个来源组织的真实身份及其与候选组织的关系。优先学校/组织官网、赛事官方名录。充分使用已有aliases；旧称、更名、新体制须查官方沿革、继承关系；仅同集团、名称近似或共同选手不足以确认同队。即使发现存量重复档案也只判断本次映射，交独立维护，不在主图合并。结合赛事日期，引用搜索工具返回的URL和支持结论的原文。不可用暂定选手同人结论证明组织相同。只能match已有候选ID、distinct或unresolved；不得合并、拆分、编造ID或推断Membership。无可靠证据则unresolved。",
+      question: "联网核验单个来源组织的真实身份及其与候选组织的关系。优先学校/组织官网、赛事官方名录。充分使用已有aliases；旧称、更名、新体制须查官方沿革、继承关系；仅同集团、名称近似或共同选手不足以确认同队。大学以地方学连独立注册参赛队为粒度：即使学校法人合并或同属一所大学，跨地方学连的分校区或独立学部队（如東海大学九州、東海大学札幌、日本大学工学部、近畿大学工学部、東京農業大学北海道オホーツク、放送大学関西、北里大学獣医学部）仍属独立参赛组织，必须判distinct，不得按法人并入主校区。即使发现存量重复档案也只判断本次映射，交独立维护，不在主图合并。结合赛事日期，引用搜索工具返回的URL和支持结论的原文。不可用暂定选手同人结论证明组织相同。只能match已有候选ID、distinct或unresolved；不得合并、拆分、编造ID或推断Membership。无可靠证据则unresolved。",
       context: { organization: org, candidates, event: { raceSlug: input.raceSlug, raceDate: ctx.raceDate },
         conflicts: state.issues.filter(i => i.organizationKey === key).map(i => ({ issueType: i.issueType, reason: i.reason })) },
       allowedIds: candidates.map(o => o.id),
