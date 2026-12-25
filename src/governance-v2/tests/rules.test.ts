@@ -4,12 +4,16 @@ import {
   academicWindow,
   adjacentSchoolWindow,
   fillUnknownDates,
+  inferOrganizationTypeFromName,
+  isDistinctUniversityBranchConflict,
   isDnsRow,
+  isOrganizationAbbreviationRecallMatch,
   markMillis,
   membershipConflict,
   normalizeName,
   normalizeSearchName,
   shouldUpdatePB,
+  universityBranchQualifier,
 } from "../rules.js";
 import { adaptRacePayload } from "../legacy-adapter.js";
 import {
@@ -504,4 +508,36 @@ test("isDnsRow recognizes Japanese absence markers, variant kanji search stays s
   assert.deepEqual(adapted.rows[0].memberships, [
     { organizationKey: "u-1", type: "enrolled", endState: "unknown" },
   ]);
+});
+
+test("cross-regional-federation university branches stay distinct from main campuses and other branches", () => {
+  assert.equal(universityBranchQualifier("東海大学九州", "university"), "九州");
+  assert.equal(universityBranchQualifier("東海大九州", "university"), "九州");
+  assert.equal(universityBranchQualifier("東海大学札幌", "university"), "札幌");
+  assert.equal(universityBranchQualifier("日本大学工学部", "university"), "工学部");
+  assert.equal(universityBranchQualifier("近畿大学工学部", "university"), "工学部");
+  assert.equal(universityBranchQualifier("東京農業大学北海道オホーツク", "university"), "北海道オホーツク");
+  assert.equal(universityBranchQualifier("東京農大オホーツク", "university"), "北海道オホーツク");
+  assert.equal(universityBranchQualifier("放送大学関西", "university"), "関西");
+  assert.equal(universityBranchQualifier("北里大学獣医学部", "university"), "獣医学部");
+  assert.equal(universityBranchQualifier("東海大学", "university"), undefined);
+  assert.equal(universityBranchQualifier("専修大学陸上部", "university"), undefined);
+  assert.equal(universityBranchQualifier("九州大学", "university"), undefined);
+  assert.equal(universityBranchQualifier("東海大札幌高校", "high_school"), undefined);
+
+  assert.equal(isDistinctUniversityBranchConflict("東海大学九州", "東海大学", "university"), true);
+  assert.equal(isDistinctUniversityBranchConflict("東海大学九州", "東海大学札幌", "university"), true);
+  assert.equal(isDistinctUniversityBranchConflict("東海大九州", "東海大学九州", "university"), false);
+  assert.equal(isDistinctUniversityBranchConflict("放送大学", "放送大学関西", "university"), true);
+  assert.equal(isDistinctUniversityBranchConflict("放送大関西", "放送大学関西", "university"), false);
+  assert.equal(isDistinctUniversityBranchConflict("日本大学工学部", "日本大学", "university"), true);
+  assert.equal(isDistinctUniversityBranchConflict("東京農大オホーツク", "東京農業大学北海道オホーツク", "university"), false);
+  assert.equal(isDistinctUniversityBranchConflict("東京農大オホーツク", "東京農業大学", "university"), true);
+  assert.equal(isDistinctUniversityBranchConflict("専修大学陸上部", "専修大学", "university"), false);
+
+  assert.equal(isOrganizationAbbreviationRecallMatch("東海大九州", "東海大学", "university"), false);
+  assert.equal(isOrganizationAbbreviationRecallMatch("放送大学", "放送大学関西", "university"), false);
+  assert.equal(inferOrganizationTypeFromName("東海大学九州"), "university");
+  assert.equal(inferOrganizationTypeFromName("日本大学工学部"), "university");
+  assert.equal(inferOrganizationTypeFromName("東海大札幌高校"), "high_school");
 });
