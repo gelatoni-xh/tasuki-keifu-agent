@@ -232,6 +232,17 @@ const updateMembershipDecisionSchema = z
     "update_membership requires at least one field to update",
   );
 
+const deleteMembershipDecisionSchema = z
+  .object({
+    kind: z.literal("delete_membership"),
+    membershipId: z.string().min(1),
+    reason: z.string().min(1),
+    evidence: z.array(evidenceSchema).min(1),
+    findingIds: z.array(z.string().uuid()).default([]),
+    findingKeys: z.array(findingRefSchema).default([]),
+  })
+  .strict();
+
 const resolveFindingDecisionSchema = z
   .object({
     kind: z.literal("resolve_finding"),
@@ -251,6 +262,7 @@ export const resolutionDecisionSchema = z.discriminatedUnion("kind", [
   createPersonDecisionSchema,
   updatePersonDecisionSchema,
   updateMembershipDecisionSchema,
+  deleteMembershipDecisionSchema,
   mergePersonDecisionSchema,
   mergeOrganizationDecisionSchema,
   bindRaceResultPersonDecisionSchema,
@@ -1266,6 +1278,59 @@ export async function executeResolutionFile(
               },
               newValue: next,
               sourceId: next.sourceId ?? null,
+              metadata: { evidence: decision.evidence, reasonNote: file.reasonNote },
+            });
+            break;
+          }
+          case "delete_membership": {
+            const existing = (
+              await c.query(
+                'SELECT * FROM public."Membership" WHERE id=$1 FOR UPDATE',
+                [decision.membershipId],
+              )
+            ).rows[0] as ExistingMembershipRow | undefined;
+            if (!existing) {
+              throw new Error(`Membership not found: ${decision.membershipId}`);
+            }
+            const remainingRrs = (
+              await c.query(
+                'SELECT COUNT(*)::int AS n FROM public."RaceResult" WHERE "personId"=$1 AND "organizationId"=$2',
+                [existing.personId, existing.organizationId],
+              )
+            ).rows[0]?.n ?? 0;
+            if (remainingRrs > 0) {
+              throw new Error(
+                `Cannot delete Membership ${decision.membershipId}: ${remainingRrs} RaceResult(s) still reference personId=${existing.personId}, organizationId=${existing.organizationId}`,
+              );
+            }
+            await c.query('DELETE FROM public."Membership" WHERE id=$1', [
+              decision.membershipId,
+            ]);
+            await c.query('DELETE FROM public."PlayerRelationCache" WHERE "personId"=$1', [
+              existing.personId,
+            ]);
+            await c.query('UPDATE public."Person" SET "updatedAt"=clock_timestamp() WHERE id=$1', [
+              existing.personId,
+            ]);
+            await c.query('UPDATE public."Organization" SET "updatedAt"=clock_timestamp() WHERE id=$1', [
+              existing.organizationId,
+            ]);
+            businessMutated = true;
+            membershipUpdated = true;
+            details = {
+              deletedMembershipId: decision.membershipId,
+              personId: existing.personId,
+              organizationId: existing.organizationId,
+            };
+            auditId = await writeAudit(c, {
+              entityType: "Membership",
+              entityId: decision.membershipId,
+              action: "delete",
+              reasonType: "source_correction",
+              reasonNote: decision.reason,
+              actorId: file.actorId,
+              oldValue: existing,
+              sourceId: existing.sourceId ?? null,
               metadata: { evidence: decision.evidence, reasonNote: file.reasonNote },
             });
             break;
