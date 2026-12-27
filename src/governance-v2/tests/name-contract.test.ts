@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { detectSuspectedGaijiDrop, isCleanSourceOrgName, isCleanSourcePersonName, orgSchema, rowSchema } from "../contracts.js";
-import { resolutionDecisionSchema } from "../resolver.js";
+import { computeMembershipUpdate, resolutionDecisionSchema } from "../resolver.js";
 import { isKanaKanjiSubsequenceMatch, normalizePersonDisplayNameJa } from "../rules.js";
 
 test("kanji display names remove inter-name whitespace", () => {
@@ -125,5 +125,118 @@ test("update_person resolution schema validates required update fields", () => {
       evidence: [{ sourceId: "src1" }],
     }).success,
     false,
+  );
+});
+
+test("update_membership schema and computeMembershipUpdate enforce date/year/basis invariants", () => {
+  const valid = resolutionDecisionSchema.safeParse({
+    kind: "update_membership",
+    membershipId: "m1",
+    startDate: "2025-04-01",
+    startDateBasis: "source",
+    endState: "ongoing",
+    reason: "修正比赛日误作入队日",
+    evidence: [{ url: "https://example.com/roster", quote: "2025年4月1日入社" }],
+  });
+  assert.equal(valid.success, true);
+
+  assert.equal(
+    resolutionDecisionSchema.safeParse({
+      kind: "update_membership",
+      membershipId: "m1",
+      reason: "empty update",
+      evidence: [{ quote: "none" }],
+    }).success,
+    false,
+  );
+
+  const baseRow = {
+    id: "m1",
+    personId: "p1",
+    organizationId: "o1",
+    type: "affiliated",
+    role: "athlete",
+    startDate: new Date("2025-11-03T00:00:00.000Z"),
+    endDate: null,
+    startYear: 2025,
+    endYear: null,
+    startDateBasis: "unknown",
+    endDateBasis: "unknown",
+    endState: "ongoing",
+    exclusivityGroup: null,
+    status: "pending",
+    notes: null,
+    sourceId: null,
+  };
+
+  if (valid.success && valid.data.kind === "update_membership") {
+    const next = computeMembershipUpdate(baseRow, valid.data);
+    assert.equal(next.startDate, "2025-04-01");
+    assert.equal(next.startYear, 2025);
+    assert.equal(next.startDateBasis, "source");
+  }
+
+  // Auto-syncs startYear when startDate changes to a new year
+  const resync = computeMembershipUpdate(baseRow, {
+    kind: "update_membership",
+    membershipId: "m1",
+    startDate: "2024-04-01",
+    startDateBasis: "source",
+    reason: "re-anchor joining date",
+    evidence: [{ quote: "2024-04-01" }],
+    findingIds: [],
+    findingKeys: [],
+  });
+  assert.equal(resync.startDate, "2024-04-01");
+  assert.equal(resync.startYear, 2024);
+
+  // Rejects explicit startDate/startYear mismatch
+  assert.throws(
+    () =>
+      computeMembershipUpdate(baseRow, {
+        kind: "update_membership",
+        membershipId: "m1",
+        startDate: "2024-04-01",
+        startYear: 2025,
+        reason: "bad mismatch",
+        evidence: [{ quote: "bad" }],
+        findingIds: [],
+        findingKeys: [],
+      }),
+    /mismatches startYear/,
+  );
+
+  // Rejects inverted window
+  assert.throws(
+    () =>
+      computeMembershipUpdate(baseRow, {
+        kind: "update_membership",
+        membershipId: "m1",
+        startDate: "2025-04-01",
+        endDate: "2024-03-31",
+        reason: "inverted",
+        evidence: [{ quote: "bad" }],
+        findingIds: [],
+        findingKeys: [],
+      }),
+    /startDate .* > endDate/,
+  );
+
+  // Rejects non-unknown basis when both date and year are null
+  assert.throws(
+    () =>
+      computeMembershipUpdate(
+        { ...baseRow, startDate: null, startYear: null },
+        {
+          kind: "update_membership",
+          membershipId: "m1",
+          startDateBasis: "source",
+          reason: "basis without date",
+          evidence: [{ quote: "bad" }],
+          findingIds: [],
+          findingKeys: [],
+        },
+      ),
+    /requires startDate or startYear/,
   );
 });

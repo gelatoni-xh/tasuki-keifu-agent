@@ -191,6 +191,47 @@ const updatePersonDecisionSchema = z
     "update_person requires at least one field to update",
   );
 
+const updateMembershipDecisionSchema = z
+  .object({
+    kind: z.literal("update_membership"),
+    membershipId: z.string().min(1),
+    type: z.enum(["origin", "enrolled", "affiliated", "graduated", "staff"]).optional(),
+    role: z.enum(["athlete", "coach", "staff"]).optional(),
+    startDate: z.iso.date().nullable().optional(),
+    endDate: z.iso.date().nullable().optional(),
+    startYear: z.number().int().min(1800).max(2200).nullable().optional(),
+    endYear: z.number().int().min(1800).max(2200).nullable().optional(),
+    startDateBasis: z.enum(["unknown", "source", "inferred"]).optional(),
+    endDateBasis: z.enum(["unknown", "source", "inferred"]).optional(),
+    endState: z.enum(["unknown", "ongoing", "ended"]).optional(),
+    exclusivityGroup: z.enum(["employment", "team_registration"]).nullable().optional(),
+    status: z.enum(["verified", "pending", "conflicting", "missing"]).optional(),
+    notes: z.string().nullable().optional(),
+    sourceId: z.string().min(1).optional(),
+    reason: z.string().min(1),
+    evidence: z.array(evidenceSchema).min(1),
+    findingIds: z.array(z.string().uuid()).default([]),
+    findingKeys: z.array(findingRefSchema).default([]),
+  })
+  .strict()
+  .refine(
+    (d) =>
+      d.type !== undefined ||
+      d.role !== undefined ||
+      d.startDate !== undefined ||
+      d.endDate !== undefined ||
+      d.startYear !== undefined ||
+      d.endYear !== undefined ||
+      d.startDateBasis !== undefined ||
+      d.endDateBasis !== undefined ||
+      d.endState !== undefined ||
+      d.exclusivityGroup !== undefined ||
+      d.status !== undefined ||
+      d.notes !== undefined ||
+      d.sourceId !== undefined,
+    "update_membership requires at least one field to update",
+  );
+
 const resolveFindingDecisionSchema = z
   .object({
     kind: z.literal("resolve_finding"),
@@ -209,6 +250,7 @@ const resolveFindingDecisionSchema = z
 export const resolutionDecisionSchema = z.discriminatedUnion("kind", [
   createPersonDecisionSchema,
   updatePersonDecisionSchema,
+  updateMembershipDecisionSchema,
   mergePersonDecisionSchema,
   mergeOrganizationDecisionSchema,
   bindRaceResultPersonDecisionSchema,
@@ -245,6 +287,128 @@ export type ResolutionExecutionSummary = {
 };
 
 const DRY_RUN_ROLLBACK = Symbol("DRY_RUN_ROLLBACK");
+
+type ExistingMembershipRow = {
+  id: string;
+  personId: string;
+  organizationId: string;
+  type: string;
+  role: string;
+  startDate: Date | string | null;
+  endDate: Date | string | null;
+  startYear: number | null;
+  endYear: number | null;
+  startDateBasis: string;
+  endDateBasis: string;
+  endState: string;
+  exclusivityGroup: string | null;
+  status: string;
+  notes: string | null;
+  sourceId: string | null;
+};
+
+type UpdateMembershipDecision = z.infer<typeof updateMembershipDecisionSchema>;
+
+function toIsoDateOrNull(value: Date | string | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) return value.toISOString().slice(0, 10);
+  const s = String(value).trim();
+  return s ? s.slice(0, 10) : null;
+}
+
+export function computeMembershipUpdate(
+  existing: ExistingMembershipRow,
+  decision: UpdateMembershipDecision,
+) {
+  const currentStartDate = toIsoDateOrNull(existing.startDate);
+  const currentEndDate = toIsoDateOrNull(existing.endDate);
+  const nextStartDate =
+    decision.startDate !== undefined ? decision.startDate : currentStartDate;
+  const nextEndDate =
+    decision.endDate !== undefined ? decision.endDate : currentEndDate;
+
+  let nextStartYear: number | null;
+  if (decision.startYear !== undefined) {
+    nextStartYear = decision.startYear;
+  } else if (decision.startDate !== undefined) {
+    nextStartYear = decision.startDate ? Number(decision.startDate.slice(0, 4)) : existing.startYear;
+  } else if (nextStartDate && existing.startYear === null) {
+    nextStartYear = Number(nextStartDate.slice(0, 4));
+  } else {
+    nextStartYear = existing.startYear;
+  }
+
+  let nextEndYear: number | null;
+  if (decision.endYear !== undefined) {
+    nextEndYear = decision.endYear;
+  } else if (decision.endDate !== undefined) {
+    nextEndYear = decision.endDate ? Number(decision.endDate.slice(0, 4)) : existing.endYear;
+  } else if (nextEndDate && existing.endYear === null) {
+    nextEndYear = Number(nextEndDate.slice(0, 4));
+  } else {
+    nextEndYear = existing.endYear;
+  }
+
+  const nextStartBasis = decision.startDateBasis ?? existing.startDateBasis;
+  const nextEndBasis = decision.endDateBasis ?? existing.endDateBasis;
+  const nextEndState = decision.endState ?? existing.endState;
+  const nextType = decision.type ?? existing.type;
+  const nextRole = decision.role ?? existing.role;
+  const nextExclusivityGroup =
+    decision.exclusivityGroup !== undefined
+      ? decision.exclusivityGroup
+      : existing.exclusivityGroup;
+  const nextStatus = decision.status ?? existing.status;
+  const nextNotes = decision.notes !== undefined ? decision.notes : existing.notes;
+  const nextSourceId = decision.sourceId ?? existing.sourceId;
+
+  if (nextStartDate && nextStartYear !== null && Number(nextStartDate.slice(0, 4)) !== nextStartYear) {
+    throw new Error(
+      `Membership ${existing.id}: startDate (${nextStartDate}) mismatches startYear (${nextStartYear})`,
+    );
+  }
+  if (nextEndDate && nextEndYear !== null && Number(nextEndDate.slice(0, 4)) !== nextEndYear) {
+    throw new Error(
+      `Membership ${existing.id}: endDate (${nextEndDate}) mismatches endYear (${nextEndYear})`,
+    );
+  }
+  if (nextStartDate && nextEndDate && nextStartDate > nextEndDate) {
+    throw new Error(
+      `Membership ${existing.id}: startDate (${nextStartDate}) > endDate (${nextEndDate})`,
+    );
+  }
+  if (nextStartYear !== null && nextEndYear !== null && nextStartYear > nextEndYear) {
+    throw new Error(
+      `Membership ${existing.id}: startYear (${nextStartYear}) > endYear (${nextEndYear})`,
+    );
+  }
+  if (nextStartDate === null && nextStartYear === null && nextStartBasis !== "unknown") {
+    throw new Error(
+      `Membership ${existing.id}: startDateBasis (${nextStartBasis}) requires startDate or startYear`,
+    );
+  }
+  if (nextEndDate === null && nextEndYear === null && nextEndBasis !== "unknown") {
+    throw new Error(
+      `Membership ${existing.id}: endDateBasis (${nextEndBasis}) requires endDate or endYear`,
+    );
+  }
+
+  return {
+    type: nextType,
+    role: nextRole,
+    startDate: nextStartDate,
+    endDate: nextEndDate,
+    startYear: nextStartYear,
+    endYear: nextEndYear,
+    startDateBasis: nextStartBasis,
+    endDateBasis: nextEndBasis,
+    endState: nextEndState,
+    exclusivityGroup: nextExclusivityGroup,
+    status: nextStatus,
+    notes: nextNotes,
+    sourceId: nextSourceId,
+  };
+}
 
 async function markFindingsResolved(
   c: PoolClient,
@@ -434,6 +598,7 @@ export async function executeResolutionFile(
       const touchedBatchIds = new Set<string>();
       let resolvedFindingCount = 0;
       let businessMutated = false;
+      let membershipUpdated = false;
 
       for (const [index, decision] of file.decisions.entries()) {
         let auditId: string;
@@ -1001,6 +1166,110 @@ export async function executeResolutionFile(
             });
             break;
           }
+          case "update_membership": {
+            const existing = (
+              await c.query(
+                'SELECT * FROM public."Membership" WHERE id=$1 FOR UPDATE',
+                [decision.membershipId],
+              )
+            ).rows[0] as ExistingMembershipRow | undefined;
+            if (!existing) {
+              throw new Error(`Membership not found: ${decision.membershipId}`);
+            }
+            const next = computeMembershipUpdate(existing, decision);
+            const manualEvidence = {
+              reason: decision.reason,
+              actorId: file.actorId,
+              updatedAt: new Date().toISOString(),
+              evidence: decision.evidence,
+            };
+            const updated = (
+              await c.query(
+                `UPDATE public."Membership"
+                 SET type=$2,
+                     role=$3,
+                     "startDate"=$4,
+                     "endDate"=$5,
+                     "startYear"=$6,
+                     "endYear"=$7,
+                     "startDateBasis"=$8,
+                     "endDateBasis"=$9,
+                     "endState"=$10,
+                     "exclusivityGroup"=$11,
+                     status=$12,
+                     notes=$13,
+                     "sourceId"=$14,
+                     "dateEvidence"=COALESCE("dateEvidence",'{}'::jsonb)||jsonb_build_object(
+                       'manualUpdates',
+                       COALESCE("dateEvidence"->'manualUpdates','[]'::jsonb)||jsonb_build_array($15::jsonb)
+                     ),
+                     "updatedAt"=clock_timestamp()
+                 WHERE id=$1
+                 RETURNING *`,
+                [
+                  decision.membershipId,
+                  next.type,
+                  next.role,
+                  next.startDate,
+                  next.endDate,
+                  next.startYear,
+                  next.endYear,
+                  next.startDateBasis,
+                  next.endDateBasis,
+                  next.endState,
+                  next.exclusivityGroup,
+                  next.status,
+                  next.notes,
+                  next.sourceId,
+                  JSON.stringify(manualEvidence),
+                ],
+              )
+            ).rows[0];
+            await c.query('DELETE FROM public."PlayerRelationCache" WHERE "personId"=$1', [
+              existing.personId,
+            ]);
+            await c.query('UPDATE public."Person" SET "updatedAt"=clock_timestamp() WHERE id=$1', [
+              existing.personId,
+            ]);
+            await c.query('UPDATE public."Organization" SET "updatedAt"=clock_timestamp() WHERE id=$1', [
+              existing.organizationId,
+            ]);
+            businessMutated = true;
+            membershipUpdated = true;
+            details = {
+              membershipId: decision.membershipId,
+              personId: existing.personId,
+              organizationId: existing.organizationId,
+              ...next,
+            };
+            auditId = await writeAudit(c, {
+              entityType: "Membership",
+              entityId: decision.membershipId,
+              action: "update",
+              reasonType: "source_correction",
+              reasonNote: decision.reason,
+              actorId: file.actorId,
+              oldValue: {
+                type: existing.type,
+                role: existing.role,
+                startDate: toIsoDateOrNull(existing.startDate),
+                endDate: toIsoDateOrNull(existing.endDate),
+                startYear: existing.startYear,
+                endYear: existing.endYear,
+                startDateBasis: existing.startDateBasis,
+                endDateBasis: existing.endDateBasis,
+                endState: existing.endState,
+                exclusivityGroup: existing.exclusivityGroup,
+                status: existing.status,
+                notes: existing.notes,
+                sourceId: existing.sourceId,
+              },
+              newValue: next,
+              sourceId: next.sourceId ?? null,
+              metadata: { evidence: decision.evidence, reasonNote: file.reasonNote },
+            });
+            break;
+          }
           case "resolve_finding": {
             details = {
               resolutionStatus: decision.resolutionStatus,
@@ -1046,7 +1315,16 @@ export async function executeResolutionFile(
       const refreshed = await refreshGovernanceSummaries(c, [...touchedBatchIds]);
       const cacheScopesInvalidated: string[] = [];
       if (businessMutated) {
-        for (const scope of ["player-detail", "competition-detail"]) {
+        const scopes = membershipUpdated
+          ? [
+              "player-detail",
+              "competition-detail",
+              "organization-detail",
+              "player-relations",
+              "players-list",
+            ]
+          : ["player-detail", "competition-detail"];
+        for (const scope of scopes) {
           await c.query(
             'INSERT INTO public."CacheInvalidation" (id,scope,version,"updatedAt") VALUES($1,$2,clock_timestamp(),clock_timestamp()) ON CONFLICT(scope) DO UPDATE SET version=clock_timestamp(),"updatedAt"=clock_timestamp()',
             [stableId("cache", scope), scope],
