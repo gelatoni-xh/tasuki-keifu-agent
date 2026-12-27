@@ -239,4 +239,24 @@ test("update_membership schema and computeMembershipUpdate enforce date/year/bas
       ),
     /requires startDate or startYear/,
   );
+
+  // delete_membership schema validation
+  assert.equal(
+    resolutionDecisionSchema.safeParse({
+      kind: "delete_membership",
+      membershipId: "m-bogus",
+      reason: "删除改绑后残留的误绑履历",
+      evidence: [{ quote: "八王子长距离中電误绑为中電工" }],
+    }).success,
+    true,
+  );
+  assert.equal(
+    resolutionDecisionSchema.safeParse({
+      kind: "delete_membership",
+      membershipId: "m-bogus",
+      reason: "missing evidence",
+      evidence: [],
+    }).success,
+    false,
+  );
 });
