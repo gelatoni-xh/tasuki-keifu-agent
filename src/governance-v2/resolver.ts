@@ -191,10 +191,24 @@ const updatePersonDecisionSchema = z
     "update_person requires at least one field to update",
   );
 
+const organizationTypeEnum = z.enum([
+  "unknown",
+  "junior_high_school",
+  "high_school",
+  "university",
+  "prefecture_representative",
+  "student_union_select",
+  "corporate_team",
+  "company",
+  "club",
+  "organizer",
+]);
+
 const updateOrganizationDecisionSchema = z
   .object({
     kind: z.literal("update_organization"),
     organizationId: z.string().min(1),
+    type: organizationTypeEnum.optional(),
     isActive: z.boolean().optional(),
     dissolvedAt: z.iso.date().nullable().optional(),
     websiteUrl: z.string().url().nullable().optional(),
@@ -209,6 +223,7 @@ const updateOrganizationDecisionSchema = z
   .strict()
   .refine(
     (d) =>
+      d.type !== undefined ||
       d.isActive !== undefined ||
       d.dissolvedAt !== undefined ||
       d.websiteUrl !== undefined ||
@@ -216,6 +231,30 @@ const updateOrganizationDecisionSchema = z
       d.notes !== undefined,
     "update_organization requires at least one field to update",
   );
+
+const unbindRaceResultOrganizationDecisionSchema = z
+  .object({
+    kind: z.literal("unbind_race_result_organization"),
+    raceResultIds: z.array(z.string().min(1)).min(1),
+    snapshotName: z.string().min(1).optional(),
+    reason: z.string().min(1),
+    evidence: z.array(evidenceSchema).min(1),
+    findingIds: z.array(z.string().uuid()).default([]),
+    findingKeys: z.array(findingRefSchema).default([]),
+  })
+  .strict();
+
+const deleteOrganizationDecisionSchema = z
+  .object({
+    kind: z.literal("delete_organization"),
+    organizationId: z.string().min(1),
+    clearPersonalBestOrganizationRef: z.boolean().default(false),
+    reason: z.string().min(1),
+    evidence: z.array(evidenceSchema).min(1),
+    findingIds: z.array(z.string().uuid()).default([]),
+    findingKeys: z.array(findingRefSchema).default([]),
+  })
+  .strict();
 
 const updateMembershipDecisionSchema = z
   .object({
@@ -325,6 +364,7 @@ export const resolutionDecisionSchema = z.discriminatedUnion("kind", [
   createPersonDecisionSchema,
   updatePersonDecisionSchema,
   updateOrganizationDecisionSchema,
+  deleteOrganizationDecisionSchema,
   createMembershipDecisionSchema,
   updateMembershipDecisionSchema,
   deleteMembershipDecisionSchema,
@@ -333,6 +373,7 @@ export const resolutionDecisionSchema = z.discriminatedUnion("kind", [
   mergeOrganizationDecisionSchema,
   bindRaceResultPersonDecisionSchema,
   bindRaceResultOrganizationDecisionSchema,
+  unbindRaceResultOrganizationDecisionSchema,
   dedupeMembershipDecisionSchema,
   resolveFindingDecisionSchema,
 ]);
@@ -555,6 +596,7 @@ export function computeMembershipUpdate(
 
 export type ExistingOrganizationRow = {
   id: string;
+  type: string;
   isActive: boolean;
   dissolvedAt: Date | string | null;
   websiteUrl: string | null;
@@ -568,6 +610,7 @@ export function computeOrganizationUpdate(
   existing: ExistingOrganizationRow,
   decision: UpdateOrganizationDecision,
 ) {
+  const nextType = decision.type ?? existing.type;
   const nextIsActive = decision.isActive ?? existing.isActive;
   const nextDissolvedAt =
     decision.dissolvedAt !== undefined
@@ -585,6 +628,7 @@ export function computeOrganizationUpdate(
   }
 
   return {
+    type: nextType,
     isActive: nextIsActive,
     dissolvedAt: nextDissolvedAt,
     websiteUrl: nextWebsiteUrl,
@@ -1032,15 +1076,17 @@ export async function executeResolutionFile(
             const next = computeOrganizationUpdate(existing, decision);
             await c.query(
               `UPDATE public."Organization"
-               SET "isActive"=$2,
-                   "dissolvedAt"=$3,
-                   "websiteUrl"=$4,
-                   status=$5,
-                   notes=$6,
+               SET type=$2,
+                   "isActive"=$3,
+                   "dissolvedAt"=$4,
+                   "websiteUrl"=$5,
+                   status=$6,
+                   notes=$7,
                    "updatedAt"=clock_timestamp()
                WHERE id=$1`,
               [
                 decision.organizationId,
+                next.type,
                 next.isActive,
                 next.dissolvedAt,
                 next.websiteUrl,
@@ -1052,6 +1098,7 @@ export async function executeResolutionFile(
             organizationUpdated = true;
             details = {
               organizationId: decision.organizationId,
+              type: next.type,
               isActive: next.isActive,
               dissolvedAt: next.dissolvedAt,
               websiteUrl: next.websiteUrl,
@@ -1066,6 +1113,7 @@ export async function executeResolutionFile(
               reasonNote: decision.reason,
               actorId: file.actorId,
               oldValue: {
+                type: existing.type,
                 isActive: existing.isActive,
                 dissolvedAt: toIsoDateOrNull(existing.dissolvedAt),
                 websiteUrl: existing.websiteUrl,
@@ -1075,6 +1123,97 @@ export async function executeResolutionFile(
               newValue: next,
               sourceId: decision.sourceId ?? null,
               metadata: { evidence: decision.evidence, reasonNote: file.reasonNote },
+            });
+            break;
+          }
+          case "delete_organization": {
+            const existing = (
+              await c.query('SELECT * FROM public."Organization" WHERE id=$1 FOR UPDATE', [
+                decision.organizationId,
+              ])
+            ).rows[0];
+            if (!existing) {
+              throw new Error(`Organization not found: ${decision.organizationId}`);
+            }
+            const [msCount, rrCount, tcrCount, pbCount] = await Promise.all([
+              c
+                .query(
+                  'SELECT COUNT(*)::int AS n FROM public."Membership" WHERE "organizationId"=$1',
+                  [decision.organizationId],
+                )
+                .then((r) => r.rows[0]?.n ?? 0),
+              c
+                .query(
+                  'SELECT COUNT(*)::int AS n FROM public."RaceResult" WHERE "organizationId"=$1',
+                  [decision.organizationId],
+                )
+                .then((r) => r.rows[0]?.n ?? 0),
+              c
+                .query(
+                  'SELECT COUNT(*)::int AS n FROM public."TeamCompetitionResult" WHERE "organizationId"=$1',
+                  [decision.organizationId],
+                )
+                .then((r) => r.rows[0]?.n ?? 0),
+              c
+                .query(
+                  'SELECT COUNT(*)::int AS n FROM public."PersonalBest" WHERE "organizationId"=$1',
+                  [decision.organizationId],
+                )
+                .then((r) => r.rows[0]?.n ?? 0),
+            ]);
+            if (msCount > 0 || rrCount > 0 || tcrCount > 0) {
+              throw new Error(
+                `Cannot delete Organization ${decision.organizationId} (${existing.nameJa}): still referenced by memberships=${msCount}, raceResults=${rrCount}, teamCompetitionResults=${tcrCount}`,
+              );
+            }
+            let clearedPersonalBestCount = 0;
+            if (pbCount > 0) {
+              if (!decision.clearPersonalBestOrganizationRef) {
+                throw new Error(
+                  `Cannot delete Organization ${decision.organizationId} (${existing.nameJa}): still referenced by personalBests=${pbCount} (set clearPersonalBestOrganizationRef=true to unlink)`,
+                );
+              }
+              const pbUpdated = await c.query(
+                'UPDATE public."PersonalBest" SET "organizationId"=NULL, "updatedAt"=clock_timestamp() WHERE "organizationId"=$1 RETURNING "personId"',
+                [decision.organizationId],
+              );
+              clearedPersonalBestCount = pbUpdated.rowCount ?? 0;
+              const affectedPbPersonIds = [...new Set(pbUpdated.rows.map((r) => r.personId))];
+              if (affectedPbPersonIds.length > 0) {
+                await c.query(
+                  'DELETE FROM public."PlayerRelationCache" WHERE "personId"=ANY($1::text[])',
+                  [affectedPbPersonIds],
+                );
+                await c.query(
+                  'UPDATE public."Person" SET "updatedAt"=clock_timestamp() WHERE id=ANY($1::text[])',
+                  [affectedPbPersonIds],
+                );
+              }
+            }
+            await c.query('DELETE FROM public."Organization" WHERE id=$1', [
+              decision.organizationId,
+            ]);
+            businessMutated = true;
+            organizationUpdated = true;
+            details = {
+              deletedOrganizationId: decision.organizationId,
+              nameJa: existing.nameJa,
+              type: existing.type,
+              clearedPersonalBestCount,
+            };
+            auditId = await writeAudit(c, {
+              entityType: "Organization",
+              entityId: decision.organizationId,
+              action: "delete",
+              reasonType: "source_correction",
+              reasonNote: decision.reason,
+              actorId: file.actorId,
+              oldValue: existing,
+              metadata: {
+                clearedPersonalBestCount,
+                evidence: decision.evidence,
+                reasonNote: file.reasonNote,
+              },
             });
             break;
           }
@@ -1303,6 +1442,88 @@ export async function executeResolutionFile(
               sourceId: decision.sourceId ?? null,
               metadata: {
                 raceResultIds: decision.raceResultIds,
+                evidence: decision.evidence,
+                reasonNote: file.reasonNote,
+              },
+            });
+            break;
+          }
+          case "unbind_race_result_organization": {
+            const uniqueIds = [...new Set(decision.raceResultIds)];
+            const beforeRows = (
+              await c.query(
+                `SELECT rr.id, rr."personId", rr."organizationId", rr."organizationNameSnapshot", o."nameJa" AS "orgNameJa"
+                 FROM public."RaceResult" rr
+                 LEFT JOIN public."Organization" o ON o.id = rr."organizationId"
+                 WHERE rr.id = ANY($1::text[])
+                 ORDER BY rr.id
+                 FOR UPDATE OF rr`,
+                [uniqueIds],
+              )
+            ).rows;
+            if (beforeRows.length !== uniqueIds.length) {
+              throw new Error(
+                `Some RaceResult IDs were not found (expected ${uniqueIds.length}, found ${beforeRows.length})`,
+              );
+            }
+            const updated = await c.query(
+              `UPDATE public."RaceResult" rr
+               SET "organizationId"=NULL,
+                   "organizationNameSnapshot"=COALESCE(
+                     $2,
+                     rr."organizationNameSnapshot",
+                     (SELECT o."nameJa" FROM public."Organization" o WHERE o.id = rr."organizationId")
+                   ),
+                   "updatedAt"=clock_timestamp()
+               WHERE rr.id=ANY($1::text[])
+               RETURNING rr.id, rr."personId", rr."organizationNameSnapshot"`,
+              [uniqueIds, decision.snapshotName ?? null],
+            );
+            const affectedPersonIds = [...new Set(beforeRows.map((r) => r.personId))];
+            const previousOrgIds = [
+              ...new Set(beforeRows.map((r) => r.organizationId).filter(Boolean)),
+            ];
+            if (affectedPersonIds.length > 0) {
+              await c.query(
+                'DELETE FROM public."PlayerRelationCache" WHERE "personId"=ANY($1::text[])',
+                [affectedPersonIds],
+              );
+              await c.query(
+                'UPDATE public."Person" SET "updatedAt"=clock_timestamp() WHERE id=ANY($1::text[])',
+                [affectedPersonIds],
+              );
+            }
+            if (previousOrgIds.length > 0) {
+              await c.query(
+                'UPDATE public."Organization" SET "updatedAt"=clock_timestamp() WHERE id=ANY($1::text[])',
+                [previousOrgIds],
+              );
+            }
+            businessMutated = true;
+            organizationUpdated = true;
+            details = {
+              unboundRaceResultCount: updated.rowCount ?? 0,
+              previousOrganizationIds: previousOrgIds,
+              snapshots: updated.rows.map((r) => ({
+                id: r.id,
+                organizationNameSnapshot: r.organizationNameSnapshot,
+              })),
+            };
+            auditId = await writeAudit(c, {
+              entityType: "RaceResult",
+              entityId: uniqueIds[0],
+              action: "update",
+              reasonType: "source_correction",
+              reasonNote: decision.reason,
+              actorId: file.actorId,
+              oldValue: beforeRows.map((r) => ({
+                id: r.id,
+                organizationId: r.organizationId,
+                organizationNameSnapshot: r.organizationNameSnapshot,
+              })),
+              newValue: details,
+              metadata: {
+                raceResultIds: uniqueIds,
                 evidence: decision.evidence,
                 reasonNote: file.reasonNote,
               },
@@ -1791,6 +2012,7 @@ export async function executeResolutionFile(
         if (organizationUpdated) {
           scopeSet.add("organization-detail");
           scopeSet.add("organizations-list");
+          scopeSet.add("players-filter");
         }
         for (const scope of scopeSet) {
           await c.query(

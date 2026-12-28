@@ -376,6 +376,7 @@ test("update_organization schema and computeOrganizationUpdate enforce active/di
 
   const activeOrg = {
     id: "org-dena",
+    type: "corporate_team",
     isActive: true,
     dissolvedAt: null,
     websiteUrl: "https://example.com",
@@ -385,10 +386,24 @@ test("update_organization schema and computeOrganizationUpdate enforce active/di
 
   if (valid.success && valid.data.kind === "update_organization") {
     const next = computeOrganizationUpdate(activeOrg, valid.data);
+    assert.equal(next.type, "corporate_team");
     assert.equal(next.isActive, false);
     assert.equal(next.dissolvedAt, "2025-04-14");
     assert.equal(next.websiteUrl, "https://example.com");
   }
+
+  // Allows reclassifying organization type
+  const reclassified = computeOrganizationUpdate(activeOrg, {
+    kind: "update_organization",
+    organizationId: "org-dena",
+    type: "university",
+    reason: "reclassify misfiled school",
+    evidence: [{ quote: "official university" }],
+    findingIds: [],
+    findingKeys: [],
+  });
+  assert.equal(reclassified.type, "university");
+  assert.equal(reclassified.isActive, true);
 
   // Rejects setting dissolvedAt while organization remains active
   assert.throws(
@@ -421,4 +436,63 @@ test("update_organization schema and computeOrganizationUpdate enforce active/di
   );
   assert.equal(reactivated.isActive, true);
   assert.equal(reactivated.dissolvedAt, null);
+});
+
+test("unbind_race_result_organization and delete_organization schemas validate required fields", () => {
+  assert.equal(
+    resolutionDecisionSchema.safeParse({
+      kind: "unbind_race_result_organization",
+      raceResultIds: ["rr-1", "rr-2"],
+      reason: "non-corporate citizen club result should keep snapshot only",
+      evidence: [{ quote: "citizen club entry" }],
+    }).success,
+    true,
+  );
+  assert.equal(
+    resolutionDecisionSchema.safeParse({
+      kind: "unbind_race_result_organization",
+      raceResultIds: [],
+      reason: "empty list",
+      evidence: [{ quote: "bad" }],
+    }).success,
+    false,
+  );
+  assert.equal(
+    resolutionDecisionSchema.safeParse({
+      kind: "unbind_race_result_organization",
+      raceResultIds: ["rr-1"],
+      reason: "missing evidence",
+      evidence: [],
+    }).success,
+    false,
+  );
+
+  assert.equal(
+    resolutionDecisionSchema.safeParse({
+      kind: "delete_organization",
+      organizationId: "org-empty-1",
+      reason: "zero-reference empty shell organization",
+      evidence: [{ quote: "0 memberships, 0 race results" }],
+    }).success,
+    true,
+  );
+  assert.equal(
+    resolutionDecisionSchema.safeParse({
+      kind: "delete_organization",
+      organizationId: "org-empty-1",
+      clearPersonalBestOrganizationRef: true,
+      reason: "cleanup non-corporate shell",
+      evidence: [{ quote: "verified" }],
+    }).success,
+    true,
+  );
+  assert.equal(
+    resolutionDecisionSchema.safeParse({
+      kind: "delete_organization",
+      organizationId: "org-empty-1",
+      reason: "missing evidence",
+      evidence: [],
+    }).success,
+    false,
+  );
 });
