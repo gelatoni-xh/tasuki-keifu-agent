@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { detectSuspectedGaijiDrop, isCleanSourceOrgName, isCleanSourcePersonName, orgSchema, rowSchema } from "../contracts.js";
-import { computeMembershipUpdate, resolutionDecisionSchema } from "../resolver.js";
+import { computeMembershipCreate, computeMembershipUpdate, resolutionDecisionSchema } from "../resolver.js";
 import { isKanaKanjiSubsequenceMatch, normalizePersonDisplayNameJa } from "../rules.js";
 
 test("kanji display names remove inter-name whitespace", () => {
@@ -254,6 +254,93 @@ test("update_membership schema and computeMembershipUpdate enforce date/year/bas
     resolutionDecisionSchema.safeParse({
       kind: "delete_membership",
       membershipId: "m-bogus",
+      reason: "missing evidence",
+      evidence: [],
+    }).success,
+    false,
+  );
+
+  // create_membership schema & invariant validation
+  const createMemValid = resolutionDecisionSchema.safeParse({
+    kind: "create_membership",
+    personId: "p-new",
+    organizationId: "o-univ",
+    type: "enrolled",
+    startDate: "2026-04-01",
+    endDate: "2030-03-31",
+    startDateBasis: "source",
+    endDateBasis: "inferred",
+    endState: "ongoing",
+    reason: "为拆出的同名新生建履历",
+    evidence: [{ quote: "第329回日体大 2026-05-30 日本体育大学" }],
+  });
+  assert.equal(createMemValid.success, true);
+  if (createMemValid.success && createMemValid.data.kind === "create_membership") {
+    const computed = computeMembershipCreate(createMemValid.data);
+    assert.equal(computed.startYear, 2026);
+    assert.equal(computed.endYear, 2030);
+    assert.equal(computed.role, "athlete");
+    assert.equal(computed.endState, "ongoing");
+  }
+  assert.throws(
+    () =>
+      computeMembershipCreate({
+        kind: "create_membership",
+        personId: "p-new",
+        organizationId: "o-univ",
+        type: "enrolled",
+        role: "athlete",
+        startDate: "2026-04-01",
+        startYear: 2025,
+        startDateBasis: "source",
+        endDateBasis: "unknown",
+        endState: "ongoing",
+        status: "pending",
+        reason: "mismatch",
+        evidence: [{ quote: "bad" }],
+        findingIds: [],
+        findingKeys: [],
+      }),
+    /mismatches startYear/,
+  );
+  assert.throws(
+    () =>
+      computeMembershipCreate({
+        kind: "create_membership",
+        personId: "p-new",
+        organizationId: "o-univ",
+        type: "enrolled",
+        role: "athlete",
+        startDate: null,
+        startYear: null,
+        startDateBasis: "source",
+        endDateBasis: "unknown",
+        endState: "unknown",
+        status: "pending",
+        reason: "basis without date",
+        evidence: [{ quote: "bad" }],
+        findingIds: [],
+        findingKeys: [],
+      }),
+    /requires startDate or startYear/,
+  );
+
+  // reassign_personal_best schema validation
+  assert.equal(
+    resolutionDecisionSchema.safeParse({
+      kind: "reassign_personal_best",
+      personalBestId: "pb-1",
+      personId: "p-new",
+      reason: "拆分同名选手后迁移错挂PB",
+      evidence: [{ quote: "2026-05-30 第329回日体大 1500m 4:03.79" }],
+    }).success,
+    true,
+  );
+  assert.equal(
+    resolutionDecisionSchema.safeParse({
+      kind: "reassign_personal_best",
+      personalBestId: "pb-1",
+      personId: "p-new",
       reason: "missing evidence",
       evidence: [],
     }).success,
