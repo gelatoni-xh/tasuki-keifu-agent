@@ -232,10 +232,47 @@ const updateMembershipDecisionSchema = z
     "update_membership requires at least one field to update",
   );
 
+const createMembershipDecisionSchema = z
+  .object({
+    kind: z.literal("create_membership"),
+    personId: z.string().min(1),
+    organizationId: z.string().min(1),
+    type: z.enum(["origin", "enrolled", "affiliated", "graduated", "staff"]),
+    role: z.enum(["athlete", "coach", "staff"]).default("athlete"),
+    startDate: z.iso.date().nullable().optional(),
+    endDate: z.iso.date().nullable().optional(),
+    startYear: z.number().int().min(1800).max(2200).nullable().optional(),
+    endYear: z.number().int().min(1800).max(2200).nullable().optional(),
+    startDateBasis: z.enum(["unknown", "source", "inferred"]).default("unknown"),
+    endDateBasis: z.enum(["unknown", "source", "inferred"]).default("unknown"),
+    endState: z.enum(["unknown", "ongoing", "ended"]).default("unknown"),
+    exclusivityGroup: z.enum(["employment", "team_registration"]).nullable().optional(),
+    status: z.enum(["verified", "pending", "conflicting", "missing"]).default("pending"),
+    notes: z.string().nullable().optional(),
+    sourceId: z.string().min(1).optional(),
+    reason: z.string().min(1),
+    evidence: z.array(evidenceSchema).min(1),
+    findingIds: z.array(z.string().uuid()).default([]),
+    findingKeys: z.array(findingRefSchema).default([]),
+  })
+  .strict();
+
 const deleteMembershipDecisionSchema = z
   .object({
     kind: z.literal("delete_membership"),
     membershipId: z.string().min(1),
+    reason: z.string().min(1),
+    evidence: z.array(evidenceSchema).min(1),
+    findingIds: z.array(z.string().uuid()).default([]),
+    findingKeys: z.array(findingRefSchema).default([]),
+  })
+  .strict();
+
+const reassignPersonalBestDecisionSchema = z
+  .object({
+    kind: z.literal("reassign_personal_best"),
+    personalBestId: z.string().min(1),
+    personId: z.string().min(1),
     reason: z.string().min(1),
     evidence: z.array(evidenceSchema).min(1),
     findingIds: z.array(z.string().uuid()).default([]),
@@ -261,8 +298,10 @@ const resolveFindingDecisionSchema = z
 export const resolutionDecisionSchema = z.discriminatedUnion("kind", [
   createPersonDecisionSchema,
   updatePersonDecisionSchema,
+  createMembershipDecisionSchema,
   updateMembershipDecisionSchema,
   deleteMembershipDecisionSchema,
+  reassignPersonalBestDecisionSchema,
   mergePersonDecisionSchema,
   mergeOrganizationDecisionSchema,
   bindRaceResultPersonDecisionSchema,
@@ -319,6 +358,7 @@ type ExistingMembershipRow = {
   sourceId: string | null;
 };
 
+type CreateMembershipDecision = z.infer<typeof createMembershipDecisionSchema>;
 type UpdateMembershipDecision = z.infer<typeof updateMembershipDecisionSchema>;
 
 function toIsoDateOrNull(value: Date | string | null | undefined): string | null {
@@ -326,6 +366,70 @@ function toIsoDateOrNull(value: Date | string | null | undefined): string | null
   if (value instanceof Date) return value.toISOString().slice(0, 10);
   const s = String(value).trim();
   return s ? s.slice(0, 10) : null;
+}
+
+export function computeMembershipCreate(decision: CreateMembershipDecision) {
+  const startDate = decision.startDate ?? null;
+  const endDate = decision.endDate ?? null;
+  const startYear =
+    decision.startYear !== undefined
+      ? decision.startYear
+      : startDate
+        ? Number(startDate.slice(0, 4))
+        : null;
+  const endYear =
+    decision.endYear !== undefined
+      ? decision.endYear
+      : endDate
+        ? Number(endDate.slice(0, 4))
+        : null;
+
+  if (startDate && startYear !== null && Number(startDate.slice(0, 4)) !== startYear) {
+    throw new Error(
+      `New Membership (${decision.personId}/${decision.organizationId}): startDate (${startDate}) mismatches startYear (${startYear})`,
+    );
+  }
+  if (endDate && endYear !== null && Number(endDate.slice(0, 4)) !== endYear) {
+    throw new Error(
+      `New Membership (${decision.personId}/${decision.organizationId}): endDate (${endDate}) mismatches endYear (${endYear})`,
+    );
+  }
+  if (startDate && endDate && startDate > endDate) {
+    throw new Error(
+      `New Membership (${decision.personId}/${decision.organizationId}): startDate (${startDate}) > endDate (${endDate})`,
+    );
+  }
+  if (startYear !== null && endYear !== null && startYear > endYear) {
+    throw new Error(
+      `New Membership (${decision.personId}/${decision.organizationId}): startYear (${startYear}) > endYear (${endYear})`,
+    );
+  }
+  if (startDate === null && startYear === null && decision.startDateBasis !== "unknown") {
+    throw new Error(
+      `New Membership (${decision.personId}/${decision.organizationId}): startDateBasis (${decision.startDateBasis}) requires startDate or startYear`,
+    );
+  }
+  if (endDate === null && endYear === null && decision.endDateBasis !== "unknown") {
+    throw new Error(
+      `New Membership (${decision.personId}/${decision.organizationId}): endDateBasis (${decision.endDateBasis}) requires endDate or endYear`,
+    );
+  }
+
+  return {
+    type: decision.type,
+    role: decision.role,
+    startDate,
+    endDate,
+    startYear,
+    endYear,
+    startDateBasis: decision.startDateBasis,
+    endDateBasis: decision.endDateBasis,
+    endState: decision.endState,
+    exclusivityGroup: decision.exclusivityGroup ?? null,
+    status: decision.status,
+    notes: decision.notes ?? null,
+    sourceId: decision.sourceId ?? null,
+  };
 }
 
 export function computeMembershipUpdate(
@@ -1178,6 +1282,106 @@ export async function executeResolutionFile(
             });
             break;
           }
+          case "create_membership": {
+            const person = (
+              await c.query('SELECT id,"displayNameJa" FROM public."Person" WHERE id=$1 FOR UPDATE', [
+                decision.personId,
+              ])
+            ).rows[0];
+            if (!person) {
+              throw new Error(`Person not found: ${decision.personId}`);
+            }
+            const org = (
+              await c.query('SELECT id,"nameJa" FROM public."Organization" WHERE id=$1 FOR UPDATE', [
+                decision.organizationId,
+              ])
+            ).rows[0];
+            if (!org) {
+              throw new Error(`Organization not found: ${decision.organizationId}`);
+            }
+            const next = computeMembershipCreate(decision);
+            const duplicate = (
+              await c.query(
+                `SELECT id FROM public."Membership"
+                 WHERE "personId"=$1 AND "organizationId"=$2 AND type=$3 AND role=$4
+                 LIMIT 1 FOR UPDATE`,
+                [decision.personId, decision.organizationId, next.type, next.role],
+              )
+            ).rows[0];
+            if (duplicate) {
+              throw new Error(
+                `Membership already exists (${duplicate.id}) for personId=${decision.personId}, organizationId=${decision.organizationId}, type=${next.type}, role=${next.role}`,
+              );
+            }
+            const membershipId = stableId(
+              "manual_membership",
+              decision.personId,
+              decision.organizationId,
+              next.type,
+              next.role,
+              String(next.startYear ?? ""),
+              String(next.endYear ?? ""),
+            );
+            const manualCreation = {
+              reason: decision.reason,
+              actorId: file.actorId,
+              createdAt: new Date().toISOString(),
+              evidence: decision.evidence,
+            };
+            await c.query(
+              `INSERT INTO public."Membership"
+               (id,"personId","organizationId",type,role,"startDate","endDate","startYear","endYear","startDateBasis","endDateBasis","endState","exclusivityGroup",status,notes,"sourceId","dateEvidence","updatedAt")
+               VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,clock_timestamp())`,
+              [
+                membershipId,
+                decision.personId,
+                decision.organizationId,
+                next.type,
+                next.role,
+                next.startDate,
+                next.endDate,
+                next.startYear,
+                next.endYear,
+                next.startDateBasis,
+                next.endDateBasis,
+                next.endState,
+                next.exclusivityGroup,
+                next.status,
+                next.notes,
+                next.sourceId,
+                JSON.stringify({ manualCreation }),
+              ],
+            );
+            await c.query('DELETE FROM public."PlayerRelationCache" WHERE "personId"=$1', [
+              decision.personId,
+            ]);
+            await c.query('UPDATE public."Person" SET "updatedAt"=clock_timestamp() WHERE id=$1', [
+              decision.personId,
+            ]);
+            await c.query('UPDATE public."Organization" SET "updatedAt"=clock_timestamp() WHERE id=$1', [
+              decision.organizationId,
+            ]);
+            businessMutated = true;
+            membershipUpdated = true;
+            details = {
+              membershipId,
+              personId: decision.personId,
+              organizationId: decision.organizationId,
+              ...next,
+            };
+            auditId = await writeAudit(c, {
+              entityType: "Membership",
+              entityId: membershipId,
+              action: "create",
+              reasonType: "source_correction",
+              reasonNote: decision.reason,
+              actorId: file.actorId,
+              newValue: details,
+              sourceId: next.sourceId ?? null,
+              metadata: { evidence: decision.evidence, reasonNote: file.reasonNote },
+            });
+            break;
+          }
           case "update_membership": {
             const existing = (
               await c.query(
@@ -1330,6 +1534,76 @@ export async function executeResolutionFile(
               reasonNote: decision.reason,
               actorId: file.actorId,
               oldValue: existing,
+              sourceId: existing.sourceId ?? null,
+              metadata: { evidence: decision.evidence, reasonNote: file.reasonNote },
+            });
+            break;
+          }
+          case "reassign_personal_best": {
+            const existing = (
+              await c.query(
+                'SELECT * FROM public."PersonalBest" WHERE id=$1 FOR UPDATE',
+                [decision.personalBestId],
+              )
+            ).rows[0];
+            if (!existing) {
+              throw new Error(`PersonalBest not found: ${decision.personalBestId}`);
+            }
+            const targetPerson = (
+              await c.query('SELECT id,"displayNameJa" FROM public."Person" WHERE id=$1 FOR UPDATE', [
+                decision.personId,
+              ])
+            ).rows[0];
+            if (!targetPerson) {
+              throw new Error(`Person not found: ${decision.personId}`);
+            }
+            if (existing.personId === decision.personId) {
+              throw new Error(
+                `PersonalBest ${decision.personalBestId} is already assigned to personId=${decision.personId}`,
+              );
+            }
+            const existingTargetPb = (
+              await c.query(
+                'SELECT id,mark FROM public."PersonalBest" WHERE "personId"=$1 AND discipline=$2 LIMIT 1 FOR UPDATE',
+                [decision.personId, existing.discipline],
+              )
+            ).rows[0];
+            if (existingTargetPb) {
+              throw new Error(
+                `Target person ${decision.personId} already has a PersonalBest (${existingTargetPb.id}: ${existingTargetPb.mark}) for discipline=${existing.discipline}`,
+              );
+            }
+            await c.query(
+              'UPDATE public."PersonalBest" SET "personId"=$2,"updatedAt"=clock_timestamp() WHERE id=$1',
+              [decision.personalBestId, decision.personId],
+            );
+            await c.query('DELETE FROM public."PlayerRelationCache" WHERE "personId"=ANY($1::text[])', [
+              [existing.personId, decision.personId],
+            ]);
+            await c.query('UPDATE public."Person" SET "updatedAt"=clock_timestamp() WHERE id=ANY($1::text[])', [
+              [existing.personId, decision.personId],
+            ]);
+            businessMutated = true;
+            details = {
+              personalBestId: decision.personalBestId,
+              fromPersonId: existing.personId,
+              toPersonId: decision.personId,
+              discipline: existing.discipline,
+              mark: existing.mark,
+            };
+            auditId = await writeAudit(c, {
+              entityType: "PersonalBest",
+              entityId: decision.personalBestId,
+              action: "update",
+              reasonType: "source_correction",
+              reasonNote: decision.reason,
+              actorId: file.actorId,
+              oldValue: {
+                personId: existing.personId,
+                discipline: existing.discipline,
+                mark: existing.mark,
+              },
+              newValue: details,
               sourceId: existing.sourceId ?? null,
               metadata: { evidence: decision.evidence, reasonNote: file.reasonNote },
             });
