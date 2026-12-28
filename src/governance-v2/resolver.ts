@@ -191,6 +191,32 @@ const updatePersonDecisionSchema = z
     "update_person requires at least one field to update",
   );
 
+const updateOrganizationDecisionSchema = z
+  .object({
+    kind: z.literal("update_organization"),
+    organizationId: z.string().min(1),
+    isActive: z.boolean().optional(),
+    dissolvedAt: z.iso.date().nullable().optional(),
+    websiteUrl: z.string().url().nullable().optional(),
+    status: z.enum(["verified", "pending", "conflicting", "missing"]).optional(),
+    notes: z.string().nullable().optional(),
+    sourceId: z.string().min(1).optional(),
+    reason: z.string().min(1),
+    evidence: z.array(evidenceSchema).min(1),
+    findingIds: z.array(z.string().uuid()).default([]),
+    findingKeys: z.array(findingRefSchema).default([]),
+  })
+  .strict()
+  .refine(
+    (d) =>
+      d.isActive !== undefined ||
+      d.dissolvedAt !== undefined ||
+      d.websiteUrl !== undefined ||
+      d.status !== undefined ||
+      d.notes !== undefined,
+    "update_organization requires at least one field to update",
+  );
+
 const updateMembershipDecisionSchema = z
   .object({
     kind: z.literal("update_membership"),
@@ -298,6 +324,7 @@ const resolveFindingDecisionSchema = z
 export const resolutionDecisionSchema = z.discriminatedUnion("kind", [
   createPersonDecisionSchema,
   updatePersonDecisionSchema,
+  updateOrganizationDecisionSchema,
   createMembershipDecisionSchema,
   updateMembershipDecisionSchema,
   deleteMembershipDecisionSchema,
@@ -526,6 +553,46 @@ export function computeMembershipUpdate(
   };
 }
 
+export type ExistingOrganizationRow = {
+  id: string;
+  isActive: boolean;
+  dissolvedAt: Date | string | null;
+  websiteUrl: string | null;
+  status: string;
+  notes: string | null;
+};
+
+type UpdateOrganizationDecision = z.infer<typeof updateOrganizationDecisionSchema>;
+
+export function computeOrganizationUpdate(
+  existing: ExistingOrganizationRow,
+  decision: UpdateOrganizationDecision,
+) {
+  const nextIsActive = decision.isActive ?? existing.isActive;
+  const nextDissolvedAt =
+    decision.dissolvedAt !== undefined
+      ? decision.dissolvedAt
+      : toIsoDateOrNull(existing.dissolvedAt);
+  const nextWebsiteUrl =
+    decision.websiteUrl !== undefined ? decision.websiteUrl : existing.websiteUrl;
+  const nextStatus = decision.status ?? existing.status;
+  const nextNotes = decision.notes !== undefined ? decision.notes : existing.notes;
+
+  if (nextIsActive && nextDissolvedAt !== null) {
+    throw new Error(
+      `Organization ${existing.id}: active organization cannot have dissolvedAt (${nextDissolvedAt}); set isActive=false or clear dissolvedAt`,
+    );
+  }
+
+  return {
+    isActive: nextIsActive,
+    dissolvedAt: nextDissolvedAt,
+    websiteUrl: nextWebsiteUrl,
+    status: nextStatus,
+    notes: nextNotes,
+  };
+}
+
 async function markFindingsResolved(
   c: PoolClient,
   input: {
@@ -715,6 +782,7 @@ export async function executeResolutionFile(
       let resolvedFindingCount = 0;
       let businessMutated = false;
       let membershipUpdated = false;
+      let organizationUpdated = false;
 
       for (const [index, decision] of file.decisions.entries()) {
         let auditId: string;
@@ -952,6 +1020,64 @@ export async function executeResolutionFile(
             });
             break;
           }
+          case "update_organization": {
+            const existing = (
+              await c.query('SELECT * FROM public."Organization" WHERE id=$1 FOR UPDATE', [
+                decision.organizationId,
+              ])
+            ).rows[0] as ExistingOrganizationRow | undefined;
+            if (!existing) {
+              throw new Error(`Organization not found: ${decision.organizationId}`);
+            }
+            const next = computeOrganizationUpdate(existing, decision);
+            await c.query(
+              `UPDATE public."Organization"
+               SET "isActive"=$2,
+                   "dissolvedAt"=$3,
+                   "websiteUrl"=$4,
+                   status=$5,
+                   notes=$6,
+                   "updatedAt"=clock_timestamp()
+               WHERE id=$1`,
+              [
+                decision.organizationId,
+                next.isActive,
+                next.dissolvedAt,
+                next.websiteUrl,
+                next.status,
+                next.notes,
+              ],
+            );
+            businessMutated = true;
+            organizationUpdated = true;
+            details = {
+              organizationId: decision.organizationId,
+              isActive: next.isActive,
+              dissolvedAt: next.dissolvedAt,
+              websiteUrl: next.websiteUrl,
+              status: next.status,
+              notes: next.notes,
+            };
+            auditId = await writeAudit(c, {
+              entityType: "Organization",
+              entityId: decision.organizationId,
+              action: "update",
+              reasonType: "source_correction",
+              reasonNote: decision.reason,
+              actorId: file.actorId,
+              oldValue: {
+                isActive: existing.isActive,
+                dissolvedAt: toIsoDateOrNull(existing.dissolvedAt),
+                websiteUrl: existing.websiteUrl,
+                status: existing.status,
+                notes: existing.notes,
+              },
+              newValue: next,
+              sourceId: decision.sourceId ?? null,
+              metadata: { evidence: decision.evidence, reasonNote: file.reasonNote },
+            });
+            break;
+          }
           case "merge_organization": {
             const merged = await mergeEntities(c, {
               kind: "merge_organization",
@@ -960,6 +1086,7 @@ export async function executeResolutionFile(
               evidence: decision.evidence,
             });
             businessMutated = true;
+            organizationUpdated = true;
             details = {
               canonicalId: decision.canonicalId,
               duplicateId: decision.duplicateId,
@@ -1654,16 +1781,18 @@ export async function executeResolutionFile(
       const refreshed = await refreshGovernanceSummaries(c, [...touchedBatchIds]);
       const cacheScopesInvalidated: string[] = [];
       if (businessMutated) {
-        const scopes = membershipUpdated
-          ? [
-              "player-detail",
-              "competition-detail",
-              "organization-detail",
-              "player-relations",
-              "players-list",
-            ]
-          : ["player-detail", "competition-detail"];
-        for (const scope of scopes) {
+        const scopeSet = new Set<string>(["player-detail", "competition-detail"]);
+        if (membershipUpdated) {
+          scopeSet.add("organization-detail");
+          scopeSet.add("organizations-list");
+          scopeSet.add("player-relations");
+          scopeSet.add("players-list");
+        }
+        if (organizationUpdated) {
+          scopeSet.add("organization-detail");
+          scopeSet.add("organizations-list");
+        }
+        for (const scope of scopeSet) {
           await c.query(
             'INSERT INTO public."CacheInvalidation" (id,scope,version,"updatedAt") VALUES($1,$2,clock_timestamp(),clock_timestamp()) ON CONFLICT(scope) DO UPDATE SET version=clock_timestamp(),"updatedAt"=clock_timestamp()',
             [stableId("cache", scope), scope],

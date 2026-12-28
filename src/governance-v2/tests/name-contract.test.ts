@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { detectSuspectedGaijiDrop, isCleanSourceOrgName, isCleanSourcePersonName, orgSchema, rowSchema } from "../contracts.js";
-import { computeMembershipCreate, computeMembershipUpdate, resolutionDecisionSchema } from "../resolver.js";
+import {
+  computeMembershipCreate,
+  computeMembershipUpdate,
+  computeOrganizationUpdate,
+  resolutionDecisionSchema,
+} from "../resolver.js";
 import { isKanaKanjiSubsequenceMatch, normalizePersonDisplayNameJa } from "../rules.js";
 
 test("kanji display names remove inter-name whitespace", () => {
@@ -346,4 +351,74 @@ test("update_membership schema and computeMembershipUpdate enforce date/year/bas
     }).success,
     false,
   );
+});
+
+test("update_organization schema and computeOrganizationUpdate enforce active/dissolved invariants", () => {
+  const valid = resolutionDecisionSchema.safeParse({
+    kind: "update_organization",
+    organizationId: "org-dena",
+    isActive: false,
+    dissolvedAt: "2025-04-14",
+    reason: "DeNA Athletics Elite ended operations in April 2025",
+    evidence: [{ quote: "Official DeNA site closed 2025-04-14" }],
+  });
+  assert.equal(valid.success, true);
+
+  assert.equal(
+    resolutionDecisionSchema.safeParse({
+      kind: "update_organization",
+      organizationId: "org-dena",
+      reason: "empty update",
+      evidence: [{ quote: "none" }],
+    }).success,
+    false,
+  );
+
+  const activeOrg = {
+    id: "org-dena",
+    isActive: true,
+    dissolvedAt: null,
+    websiteUrl: "https://example.com",
+    status: "verified",
+    notes: null,
+  };
+
+  if (valid.success && valid.data.kind === "update_organization") {
+    const next = computeOrganizationUpdate(activeOrg, valid.data);
+    assert.equal(next.isActive, false);
+    assert.equal(next.dissolvedAt, "2025-04-14");
+    assert.equal(next.websiteUrl, "https://example.com");
+  }
+
+  // Rejects setting dissolvedAt while organization remains active
+  assert.throws(
+    () =>
+      computeOrganizationUpdate(activeOrg, {
+        kind: "update_organization",
+        organizationId: "org-dena",
+        dissolvedAt: "2025-04-14",
+        reason: "missing isActive=false",
+        evidence: [{ quote: "bad" }],
+        findingIds: [],
+        findingKeys: [],
+      }),
+    /active organization cannot have dissolvedAt/,
+  );
+
+  // Allows reactivating when dissolvedAt is cleared to null
+  const reactivated = computeOrganizationUpdate(
+    { ...activeOrg, isActive: false, dissolvedAt: new Date("2025-04-14T00:00:00.000Z") },
+    {
+      kind: "update_organization",
+      organizationId: "org-dena",
+      isActive: true,
+      dissolvedAt: null,
+      reason: "re-launched team",
+      evidence: [{ quote: "official relaunch" }],
+      findingIds: [],
+      findingKeys: [],
+    },
+  );
+  assert.equal(reactivated.isActive, true);
+  assert.equal(reactivated.dissolvedAt, null);
 });
